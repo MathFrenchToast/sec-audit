@@ -1,0 +1,821 @@
+"""Headless LLM CLI runner for sec-audit phases 2 (Triage) and 3 (Business Logic Audit).
+
+Supports:
+- agy      : Antigravity CLI (`agy -p ... --sandbox --output-format stream-json --settings ...`)
+- claude   : Claude Code (`claude -p ... --allowedTools Read,Glob,Grep --output-format json`)
+- opencode : OpenCode CLI (`opencode run ...`)
+- auto     : Auto-detects the first installed provider (agy -> claude -> opencode)
+- custom   : Arbitrary CLI template via --llm-cmd (reads prompt from stdin or {prompt_file})
+
+Tracks per-phase and cumulative token/cost/duration metrics in `<out_dir>/llm-metrics.json`
+and supports `--resume` (phase checkpointing + intra-phase conversation resume for agy/claude).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+PROVIDERS = ("agy", "claude", "opencode")
+DURATION_RE = re.compile(r"^(\d+)(s|m|h)?$", re.IGNORECASE)
+USAGE_KEYS = ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens")
+
+AGY_DENIED_RULES = (
+    "write_file(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "download_url(*)",
+    "command(rm)",
+    "command(mv)",
+    "command(cp)",
+    "command(chmod)",
+    "command(chown)",
+    "command(sudo)",
+    "command(su)",
+    "command(curl)",
+    "command(wget)",
+    "command(git push)",
+    "command(git commit)",
+    "command(git reset)",
+    "command(git checkout)",
+    "command(git clean)",
+    "command(git rebase)",
+    "command(npm install)",
+    "command(pip install)",
+    "command(docker)",
+    "command(dd)",
+    "command(mkfs)",
+    "command(tee)",
+    "command(truncate)",
+)
+
+RESUME_CONTINUATION_PROMPT = (
+    "La session précédente d'analyse défensive a été interrompue avant la production finale. "
+    "Reprends directement à partir des fichiers déjà lus (évite de relire ce qui est déjà connu) "
+    "et produis uniquement le rapport Markdown complet et structuré demandé initialement, "
+    "en posture strictement défensive (constats factuels + correctifs, sans payload offensif)."
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_timeout_seconds(value: str) -> tuple[int, str]:
+    """Parse a human duration like '15m', '900s', '1h', or '900' into (seconds, go_duration)."""
+    match = DURATION_RE.match(value.strip())
+    if not match:
+        raise ValueError(f"Durée de timeout invalide : {value!r} (exemples valides : 600s, 15m, 1h)")
+    amount = int(match.group(1))
+    unit = (match.group(2) or "s").lower()
+    if amount <= 0:
+        raise ValueError("Le timeout doit être strictement positif.")
+    multiplier = {"s": 1, "m": 60, "h": 3600}[unit]
+    return amount * multiplier, f"{amount}{unit}"
+
+
+def detect_provider() -> str:
+    """Return the first available LLM CLI binary among PROVIDERS."""
+    for candidate in PROVIDERS:
+        if shutil.which(candidate):
+            return candidate
+    raise RuntimeError(
+        "Aucune CLI LLM détectée dans le PATH (recherché : agy, claude, opencode). "
+        "Installez-en une ou passez --llm-cmd."
+    )
+
+
+def _normalize_usage(raw_usage: dict[str, Any] | None) -> dict[str, int]:
+    """Normalize token usage across agy and claude JSON schemas."""
+    if not isinstance(raw_usage, dict):
+        return {k: 0 for k in USAGE_KEYS}
+
+    input_toks = int(raw_usage.get("input_tokens") or 0)
+    output_toks = int(raw_usage.get("output_tokens") or 0)
+    thinking_toks = int(raw_usage.get("thinking_tokens") or 0)
+    cache_read = int(
+        raw_usage.get("cache_read_tokens")
+        or raw_usage.get("cache_read_input_tokens")
+        or 0
+    )
+    cache_create = int(raw_usage.get("cache_creation_input_tokens") or 0)
+    total_toks = int(raw_usage.get("total_tokens") or 0)
+    if total_toks == 0 and (input_toks or output_toks or cache_read or cache_create):
+        total_toks = input_toks + output_toks + cache_read + cache_create
+
+    return {
+        "input_tokens": input_toks,
+        "output_tokens": output_toks,
+        "thinking_tokens": thinking_toks,
+        "cache_read_tokens": cache_read,
+        "total_tokens": total_toks,
+    }
+
+
+def load_metrics(out_dir: Path) -> dict[str, Any]:
+    """Load existing llm-metrics.json or return an empty template."""
+    metrics_path = out_dir / "llm-metrics.json"
+    if metrics_path.is_file():
+        try:
+            data = json.loads(metrics_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("phases"), dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "schema_version": "1.0",
+        "updated_at": _utc_now(),
+        "phases": {},
+        "totals": {
+            "duration_seconds": 0.0,
+            **{k: 0 for k in USAGE_KEYS},
+            "cost_usd": None,
+        },
+    }
+
+
+def recompute_totals(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Recompute cumulative totals across all recorded phases."""
+    phases = metrics.get("phases") or {}
+    total_dur = 0.0
+    usage_totals = {k: 0 for k in USAGE_KEYS}
+    cost_sum = 0.0
+    has_cost = False
+
+    for pdata in phases.values():
+        if not isinstance(pdata, dict):
+            continue
+        dur = pdata.get("duration_seconds")
+        if isinstance(dur, (int, float)):
+            total_dur += float(dur)
+        usage = pdata.get("usage") or {}
+        for k in USAGE_KEYS:
+            val = usage.get(k)
+            if isinstance(val, (int, float)):
+                usage_totals[k] += int(val)
+        cost = pdata.get("cost_usd")
+        if isinstance(cost, (int, float)):
+            cost_sum += float(cost)
+            has_cost = True
+
+    metrics["updated_at"] = _utc_now()
+    metrics["totals"] = {
+        "duration_seconds": round(total_dur, 2),
+        **usage_totals,
+        "cost_usd": round(cost_sum, 6) if has_cost else None,
+    }
+    return metrics
+
+
+def save_phase_metrics(out_dir: Path, phase: str, entry: dict[str, Any]) -> dict[str, Any]:
+    """Update a single phase entry in `<out_dir>/llm-metrics.json` atomically."""
+    metrics = load_metrics(out_dir)
+    entry = dict(entry)
+    entry["updated_at"] = _utc_now()
+    metrics.setdefault("phases", {})[phase] = entry
+    recompute_totals(metrics)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = out_dir / "llm-metrics.json"
+    metrics_path.write_text(json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return metrics
+
+
+def _build_delta_context(phase: str, out_dir: Path, full_audit: bool = False) -> str:
+    """Build incremental delta guidance from findings-compact.json if a previous DB run exists."""
+    compact_path = out_dir / "findings-compact.json"
+    if not compact_path.is_file():
+        return ""
+    try:
+        compact = json.loads(compact_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+
+    delta = compact.get("delta")
+    if not isinstance(delta, dict) or delta.get("is_first_run", True):
+        return ""
+
+    run_id = delta.get("run_id")
+    if phase == "triage":
+        return (
+            f"\nContexte incrémental (Base vivante — Run #{run_id}) :\n"
+            f"- Nouvelles alertes (`NEW`) : {delta.get('new', 0)} | Réouvertes (`REOPENED`) : {delta.get('reopened', 0)} | "
+            f"À revérifier suite à changement de fichier lié (`NEEDS_RECHECK`) : {delta.get('needs_recheck', 0)}\n"
+            f"- Déjà ouvertes (`OPEN`) : {delta.get('open', 0)} | Clôturées (`FIXED`) : {delta.get('fixed', 0)} | "
+            f"Mémorisées (`FALSE_POSITIVE` / `ACCEPTED_RISK` inchangées) : {delta.get('suppressed_by_db', 0)}\n"
+            "- Priorise en premier les findings `NEW`, `REOPENED` et `NEEDS_RECHECK`. "
+            "Ne ré-analyse pas les findings déjà classés `FALSE_POSITIVE` ou `ACCEPTED_RISK` dont les fichiers liés n'ont pas changé (rappelle-les simplement en 1 ligne si pertinent).\n"
+        )
+
+    if phase == "logic" and not full_audit:
+        changed = delta.get("changed_files") or []
+        if delta.get("core_security_changed"):
+            return (
+                f"\nContexte incrémental (Run #{run_id}) : des fichiers socles sécurité/auth/routing ont changé "
+                f"({len(changed)} fichier(s) modifié(s)) → effectue une revue défensive complète.\n"
+            )
+        if changed:
+            listed = "\n".join(f"  - `{p}`" for p in changed[:40])
+            return (
+                f"\nContexte incrémental (Base vivante — Run #{run_id}) :\n"
+                f"{len(changed)} fichier(s) ont changé depuis la dernière session :\n{listed}\n"
+                "Utilise ces fichiers modifiés comme **points d'entrée** et trace les parcours multi-fichiers "
+                "complets (middlewares, appelants, services, ORM) qui les touchent, sans ré-auditer les parties totalement inchangées.\n"
+            )
+
+    return ""
+
+
+def build_phase_prompt(
+    skill_path: Path,
+    phase: str,
+    target_repo: Path,
+    out_dir: Path,
+    full_audit: bool = False,
+) -> str:
+    """Wrap a skill Markdown file with explicit defensive framing and stdout-only output contract."""
+    if not skill_path.is_file():
+        raise FileNotFoundError(f"Skill introuvable : {skill_path}")
+    skill_text = skill_path.read_text(encoding="utf-8").strip()
+
+    compact_file = out_dir / "findings-compact.json"
+    sbom_file = out_dir / "sbom.cdx.json"
+    delta_ctx = _build_delta_context(phase, out_dir, full_audit=full_audit)
+
+    header = (
+        "Contexte : revue de code défensive et durcissement applicatif (hardening & compliance) "
+        f"sur le dépôt interne autorisé `{target_repo}`.\n"
+        f"Dossier des rapports d'analyse : `{out_dir}`.\n"
+        f"- Synthèse des alertes statiques (entrée principale) : `{compact_file}`\n"
+        f"- Inventaire SBOM CycloneDX : `{sbom_file}`\n"
+        f"{delta_ctx}\n"
+        "Cadre d'exécution (mode non-interactif lecture seule) :\n"
+        "- Opère en lecture seule : ne modifie et ne crée aucun fichier dans le dépôt.\n"
+        "- Utilise `read_file` et des commandes d'inspection en lecture seule (`find`, `rg`, `grep`, `ls`, `cat`, `head`, `tail`, `wc`, `git ls-files`, `git log`).\n"
+        "- Base ton analyse directement sur le code local du dépôt et les rapports générés (évite les recherches web superflues afin de garder un temps d'exécution court).\n"
+        "- Adopte une posture strictement défensive orientée remédiation : ne génère jamais de payload offensif, "
+        "de requête d'exploitation concrète ni de secret en clair.\n"
+        "- Retourne directement le rapport Markdown complet dans ta réponse finale (sans préambule inutile) ; "
+        f"il sera enregistré automatiquement dans `{out_dir / ('TRIAGE.md' if phase == 'triage' else 'LOGIC_AUDIT.md')}`.\n\n"
+        "--- GUIDE DE REVUE ---\n\n"
+    )
+    return header + skill_text + "\n"
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def build_agy_readonly_settings(target_repo: Path, out_dir: Path) -> str:
+    """Build an ephemeral read-only Antigravity CLI --settings JSON payload (Deny > Ask > Allow)."""
+    allow_rules = [
+        f"read_file({target_repo.resolve()})",
+        f"read_file({out_dir.resolve()})",
+        "command(*)",
+    ]
+    payload = {
+        "permissions": {
+            "allow": allow_rules,
+            "deny": list(AGY_DENIED_RULES),
+        }
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def parse_agy_json_output(raw_stdout: str) -> tuple[str, str | None, dict[str, Any]]:
+    """Parse agy --output-format json or stream-json stdout into (response_text, error_msg, metadata)."""
+    text = raw_stdout.strip()
+    if not text:
+        return "", "Sortie JSON vide d'agy.", {}
+    for line in reversed(text.splitlines()):
+        candidate = line.strip()
+        if candidate.startswith("{") and candidate.endswith("}"):
+            try:
+                payload = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+            if payload.get("event") == "result" and isinstance(payload.get("result"), dict):
+                payload = payload["result"]
+            elif "event" in payload and payload.get("event") != "result":
+                continue
+            status = str(payload.get("status", ""))
+            response = str(payload.get("response") or "")
+            error = payload.get("error")
+            usage = _normalize_usage(payload.get("usage"))
+            meta: dict[str, Any] = {
+                "status": status,
+                "conversation_id": payload.get("conversation_id"),
+                "duration_seconds": payload.get("duration_seconds"),
+                "usage": usage,
+                "total_tokens": usage["total_tokens"],
+                "cost_usd": None,
+            }
+            if status and status != "SUCCESS":
+                return response, str(error or f"Statut agy non-succès : {status}"), meta
+            return response, None, meta
+    return text, None, {}
+
+
+def parse_claude_json_output(raw_stdout: str) -> tuple[str, str | None, dict[str, Any]]:
+    """Parse `claude -p --output-format json` stdout into (response_text, error_msg, metadata)."""
+    text = raw_stdout.strip()
+    if not text:
+        return "", "Sortie JSON vide de claude.", {}
+    for line in reversed(text.splitlines()):
+        candidate = line.strip()
+        if candidate.startswith("{") and candidate.endswith("}"):
+            try:
+                payload = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+            is_error = bool(payload.get("is_error"))
+            response = str(payload.get("result") or "")
+            duration_ms = payload.get("duration_ms")
+            duration_seconds = round(float(duration_ms) / 1000.0, 2) if isinstance(duration_ms, (int, float)) else None
+            usage = _normalize_usage(payload.get("usage"))
+            cost_usd = payload.get("total_cost_usd")
+            meta: dict[str, Any] = {
+                "status": "ERROR" if is_error else "SUCCESS",
+                "conversation_id": payload.get("session_id"),
+                "duration_seconds": duration_seconds,
+                "usage": usage,
+                "total_tokens": usage["total_tokens"],
+                "cost_usd": float(cost_usd) if isinstance(cost_usd, (int, float)) else None,
+            }
+            if is_error:
+                return response, str(response or "Erreur retournée par Claude Code."), meta
+            return response, None, meta
+    return text, None, {}
+
+
+def build_command(
+    provider: str | None,
+    llm_cmd: str | None,
+    prompt: str,
+    target_repo: Path,
+    out_dir: Path,
+    model: str | None = None,
+    effort: str | None = None,
+    timeout_str: str = "15m",
+    prompt_file: Path | None = None,
+    resume_conversation_id: str | None = None,
+) -> tuple[list[str], str | None]:
+    """Build (argv, stdin_text) for the selected LLM CLI."""
+    if llm_cmd:
+        tokens = shlex.split(llm_cmd)
+        if not tokens:
+            raise ValueError("--llm-cmd est vide.")
+        uses_file = any("{prompt_file}" in tok for tok in tokens)
+        if uses_file:
+            if prompt_file is None:
+                raise ValueError("prompt_file requis lorsque {prompt_file} est utilisé dans --llm-cmd.")
+            cmd = [tok.replace("{prompt_file}", str(prompt_file)) for tok in tokens]
+            return cmd, None
+        return tokens, prompt
+
+    if provider == "auto":
+        provider = detect_provider()
+
+    if provider == "agy":
+        cmd = [
+            "agy",
+            "-p",
+            prompt,
+            "--sandbox",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--print-timeout",
+            timeout_str,
+            "--settings",
+            build_agy_readonly_settings(target_repo, out_dir),
+        ]
+        if resume_conversation_id:
+            cmd.extend(["--conversation", resume_conversation_id])
+        if not _is_within(out_dir, target_repo):
+            cmd.extend(["--add-dir", str(out_dir.resolve())])
+        if model:
+            cmd.extend(["--model", model])
+        if effort:
+            cmd.extend(["--effort", effort])
+        return cmd, None
+
+    if provider == "claude":
+        cmd = [
+            "claude",
+            "-p",
+            prompt,
+            "--allowedTools",
+            "Read,Glob,Grep",
+            "--output-format",
+            "json",
+        ]
+        if resume_conversation_id:
+            cmd.extend(["--resume", resume_conversation_id])
+        if model:
+            cmd.extend(["--model", model])
+        return cmd, None
+
+    if provider == "opencode":
+        cmd = ["opencode", "run"]
+        if model:
+            cmd.extend(["-m", model])
+        cmd.append(prompt)
+        return cmd, None
+
+    raise ValueError(f"Provider LLM non supporté : {provider!r} (valeurs attendues : agy, claude, opencode, auto)")
+
+
+def invoke_llm_phase(
+    *,
+    phase: str,
+    skill_path: Path,
+    output_file: Path,
+    target_repo: Path,
+    out_dir: Path,
+    provider: str | None,
+    llm_cmd: str | None,
+    model: str | None,
+    effort: str | None,
+    timeout_str: str,
+    dry_run: bool = False,
+    resume_conversation_id: str | None = None,
+    full_audit: bool = False,
+) -> Path:
+    """Execute one LLM audit phase, persist token/duration metrics, and write Markdown to output_file."""
+    timeout_sec, normalized_duration = parse_timeout_seconds(timeout_str)
+    resolved_provider = detect_provider() if (provider == "auto" and not llm_cmd) else provider
+
+    if resume_conversation_id and resolved_provider in ("agy", "claude"):
+        prompt = RESUME_CONTINUATION_PROMPT
+    else:
+        prompt = build_phase_prompt(skill_path, phase, target_repo, out_dir, full_audit=full_audit)
+        resume_conversation_id = None
+
+    with tempfile.NamedTemporaryFile("w", prefix=f"sec-audit-{phase}-", suffix=".md", encoding="utf-8", delete=True) as tf:
+        tf.write(prompt)
+        tf.flush()
+        prompt_path = Path(tf.name)
+
+        cmd, stdin_data = build_command(
+            provider=resolved_provider,
+            llm_cmd=llm_cmd,
+            prompt=prompt,
+            target_repo=target_repo,
+            out_dir=out_dir,
+            model=model,
+            effort=effort,
+            timeout_str=normalized_duration,
+            prompt_file=prompt_path,
+            resume_conversation_id=resume_conversation_id,
+        )
+
+        # Redact full prompt and verbose settings JSON in logs for readability
+        display_cmd: list[str] = []
+        skip_next = False
+        for idx, arg in enumerate(cmd):
+            if skip_next:
+                skip_next = False
+                continue
+            if arg == prompt:
+                display_cmd.append(f"<PROMPT:{len(arg)} chars>")
+            elif arg == "--settings" and idx + 1 < len(cmd):
+                display_cmd.extend(["--settings", "<READONLY_PERMISSIONS_JSON>"])
+                skip_next = True
+            else:
+                display_cmd.append(arg)
+        print(f"[llm:{phase}] Commande : {' '.join(shlex.quote(x) for x in display_cmd)}")
+        print(f"[llm:{phase}] CWD      : {target_repo}")
+        print(f"[llm:{phase}] Sortie   : {output_file}")
+        if resume_conversation_id:
+            print(f"[llm:{phase}] Reprise  : session/conversation {resume_conversation_id}")
+
+        if dry_run:
+            print(f"[llm:{phase}] --dry-run-llm actif : exécution ignorée.")
+            return output_file
+
+        binary = cmd[0]
+        if not shutil.which(binary):
+            raise FileNotFoundError(
+                f"Exécutable LLM introuvable dans le PATH : {binary!r}. "
+                "Vérifiez son installation ou utilisez --llm / --llm-cmd."
+            )
+
+        started_at = time.monotonic()
+        active_conv_id = resume_conversation_id
+        steps_count = 0
+
+        phase_record: dict[str, Any] = {
+            "status": "IN_PROGRESS",
+            "provider": resolved_provider or "custom",
+            "model": model,
+            "effort": effort,
+            "conversation_id": active_conv_id,
+            "duration_seconds": 0.0,
+            "steps_count": 0,
+            "usage": {k: 0 for k in USAGE_KEYS},
+            "cost_usd": None,
+            "output_file": output_file.name,
+        }
+        save_phase_metrics(out_dir, phase, phase_record)
+
+        is_agy_stream = binary == "agy" and "--output-format" in cmd and "stream-json" in cmd
+        is_claude_json = binary == "claude" and "--output-format" in cmd and "json" in cmd
+
+        if is_agy_stream:
+            stdout_lines: list[str] = []
+            proc_p = subprocess.Popen(
+                cmd,
+                cwd=str(target_repo),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc_p.stdout is not None
+            try:
+                for raw_line in proc_p.stdout:
+                    stdout_lines.append(raw_line)
+                    stripped = raw_line.strip()
+                    if stripped.startswith("{") and stripped.endswith("}"):
+                        try:
+                            ev = json.loads(stripped)
+                        except json.JSONDecodeError:
+                            continue
+                        ev_type = ev.get("event")
+                        if ev_type == "init" and ev.get("conversation_id"):
+                            active_conv_id = str(ev["conversation_id"])
+                            phase_record["conversation_id"] = active_conv_id
+                            save_phase_metrics(out_dir, phase, phase_record)
+                        elif ev_type == "step_update":
+                            su = ev.get("step_update") or {}
+                            if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
+                                steps_count += 1
+                                print(
+                                    f"[llm:{phase}] étape {su.get('step_index')} : {su.get('tool_name')}",
+                                    flush=True,
+                                )
+                stderr_text = proc_p.stderr.read() if proc_p.stderr else ""
+                returncode = proc_p.wait(timeout=timeout_sec)
+            except KeyboardInterrupt:
+                proc_p.terminate()
+                try:
+                    proc_p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc_p.kill()
+                    proc_p.wait()
+                phase_record["status"] = "INTERRUPTED"
+                phase_record["conversation_id"] = active_conv_id
+                phase_record["steps_count"] = steps_count
+                phase_record["duration_seconds"] = round(time.monotonic() - started_at, 2)
+                save_phase_metrics(out_dir, phase, phase_record)
+                raise
+            except subprocess.TimeoutExpired:
+                proc_p.kill()
+                proc_p.wait()
+                phase_record["status"] = "INTERRUPTED"
+                phase_record["conversation_id"] = active_conv_id
+                phase_record["steps_count"] = steps_count
+                phase_record["duration_seconds"] = round(time.monotonic() - started_at, 2)
+                save_phase_metrics(out_dir, phase, phase_record)
+                raise RuntimeError(f"La phase LLM '{phase}' (agy) a dépassé le timeout de {normalized_duration}.")
+
+            if stderr_text.strip():
+                print(stderr_text.strip(), file=sys.stderr)
+
+            response_text, agy_error, meta = parse_agy_json_output("".join(stdout_lines))
+            elapsed = round(float(meta.get("duration_seconds") or (time.monotonic() - started_at)), 2)
+            phase_record["conversation_id"] = meta.get("conversation_id") or active_conv_id
+            phase_record["duration_seconds"] = elapsed
+            phase_record["steps_count"] = steps_count
+            phase_record["usage"] = meta.get("usage") or {k: 0 for k in USAGE_KEYS}
+
+            if returncode != 0 or agy_error:
+                detail = agy_error or f"code de sortie {returncode}"
+                phase_record["status"] = "INTERRUPTED" if "timeout" in detail.lower() else "ERROR"
+                phase_record["error"] = detail
+                save_phase_metrics(out_dir, phase, phase_record)
+                raise RuntimeError(f"La phase LLM '{phase}' (agy) a échoué : {detail}")
+
+            content = response_text.strip()
+        else:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(target_repo),
+                    input=stdin_data,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+            except KeyboardInterrupt:
+                phase_record["status"] = "INTERRUPTED"
+                phase_record["duration_seconds"] = round(time.monotonic() - started_at, 2)
+                save_phase_metrics(out_dir, phase, phase_record)
+                raise
+            except subprocess.TimeoutExpired:
+                phase_record["status"] = "INTERRUPTED"
+                phase_record["duration_seconds"] = round(time.monotonic() - started_at, 2)
+                save_phase_metrics(out_dir, phase, phase_record)
+                raise RuntimeError(f"La phase LLM '{phase}' ({binary}) a dépassé le timeout de {normalized_duration}.")
+
+            if proc.stderr.strip():
+                print(proc.stderr.strip(), file=sys.stderr)
+
+            elapsed = round(time.monotonic() - started_at, 2)
+            if is_claude_json:
+                response_text, claude_err, meta = parse_claude_json_output(proc.stdout)
+                phase_record["conversation_id"] = meta.get("conversation_id") or active_conv_id
+                phase_record["duration_seconds"] = meta.get("duration_seconds") or elapsed
+                phase_record["usage"] = meta.get("usage") or {k: 0 for k in USAGE_KEYS}
+                phase_record["cost_usd"] = meta.get("cost_usd")
+                if proc.returncode != 0 or claude_err:
+                    detail = claude_err or f"code de sortie {proc.returncode}"
+                    phase_record["status"] = "ERROR"
+                    phase_record["error"] = detail
+                    save_phase_metrics(out_dir, phase, phase_record)
+                    raise RuntimeError(f"La phase LLM '{phase}' (claude) a échoué : {detail}")
+                content = response_text.strip()
+            else:
+                phase_record["duration_seconds"] = elapsed
+                if proc.returncode != 0:
+                    phase_record["status"] = "ERROR"
+                    phase_record["error"] = f"code de sortie {proc.returncode}"
+                    save_phase_metrics(out_dir, phase, phase_record)
+                    raise RuntimeError(
+                        f"La phase LLM '{phase}' ({binary}) a échoué avec le code {proc.returncode}."
+                    )
+                content = proc.stdout.strip()
+
+        if not content:
+            phase_record["status"] = "ERROR"
+            phase_record["error"] = "Sortie vide."
+            save_phase_metrics(out_dir, phase, phase_record)
+            raise RuntimeError(
+                f"La phase LLM '{phase}' ({binary}) s'est terminée sans produire de contenu exploitable."
+            )
+
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_text(content + "\n", encoding="utf-8")
+
+        phase_record["status"] = "SUCCESS"
+        phase_record.pop("error", None)
+        save_phase_metrics(out_dir, phase, phase_record)
+
+        usage = phase_record["usage"]
+        cost_part = f", coût=${phase_record['cost_usd']:.4f}" if isinstance(phase_record.get("cost_usd"), (int, float)) else ""
+        print(
+            f"[llm:{phase}] Métriques : durée={phase_record['duration_seconds']:.1f}s, "
+            f"tokens={usage['total_tokens']} (in={usage['input_tokens']}, out={usage['output_tokens']}, "
+            f"cache={usage['cache_read_tokens']}){cost_part}"
+        )
+        print(f"[llm:{phase}] Rapport écrit : {output_file} ({len(content)} caractères)")
+        return output_file
+
+
+def _resolve_resume_action(
+    phase: str,
+    output_file: Path,
+    metrics: dict[str, Any],
+    provider: str | None,
+) -> tuple[str, str | None]:
+    """Return ('skip', None) | ('resume_conv', conv_id) | ('run', None)."""
+    saved = (metrics.get("phases") or {}).get(phase) or {}
+    saved_status = str(saved.get("status") or "")
+    saved_conv = saved.get("conversation_id")
+    saved_provider = saved.get("provider")
+
+    if output_file.is_file() and output_file.stat().st_size > 0 and saved_status != "INTERRUPTED":
+        return "skip", None
+    if saved_status == "INTERRUPTED" and saved_conv and (not provider or provider == "auto" or saved_provider == provider):
+        return "resume_conv", str(saved_conv)
+    return "run", None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Exécute les phases LLM (triage SAST + logique métier) via agy, claude -p, opencode ou --llm-cmd."
+    )
+    parser.add_argument("--target-repo", type=Path, required=True, help="Chemin du dépôt audité")
+    parser.add_argument("--out-dir", type=Path, required=True, help="Dossier .audit-report")
+    parser.add_argument("--skills-dir", type=Path, required=True, help="Dossier contenant les fichiers skills/*.md")
+    parser.add_argument("--provider", choices=("agy", "claude", "opencode", "auto"), default=None)
+    parser.add_argument("--llm-cmd", type=str, default=None, help="Commande CLI LLM personnalisée")
+    parser.add_argument("--model", type=str, default=None, help="Modèle LLM optionnel")
+    parser.add_argument("--effort", type=str, default=None, help="Niveau d'effort (agy : low|medium|high|max)")
+    parser.add_argument("--timeout", type=str, default="15m", help="Timeout par phase (défaut: 15m)")
+    parser.add_argument("--skip-triage", action="store_true", help="Ignorer la phase 2 (01-triage-sast)")
+    parser.add_argument("--skip-logic", action="store_true", help="Ignorer la phase 3 (02-business-logic)")
+    parser.add_argument("--resume", action="store_true", help="Reprendre les phases manquantes ou interrompues")
+    parser.add_argument("--full", action="store_true", help="Forcer une revue complète (ignore le mode incrémental)")
+    parser.add_argument("--dry-run", action="store_true", help="Affiche les commandes sans appeler le LLM")
+    args = parser.parse_args(argv)
+
+    if not args.provider and not args.llm_cmd:
+        parser.error("Spécifiez --provider (agy|claude|opencode|auto) ou --llm-cmd.")
+
+    target_repo = args.target_repo.resolve()
+    out_dir = args.out_dir.resolve()
+    skills_dir = args.skills_dir.resolve()
+    existing_metrics = load_metrics(out_dir) if args.resume else {}
+
+    failed_phases: list[str] = []
+
+    phases_plan = [
+        ("triage", "Phase 2 : Triage SAST & Supply Chain (LLM)", skills_dir / "01-triage-sast.md", out_dir / "TRIAGE.md", args.skip_triage),
+        ("logic", "Phase 3 : Audit de logique métier (LLM)", skills_dir / "02-business-logic.md", out_dir / "LOGIC_AUDIT.md", args.skip_logic),
+    ]
+
+    for phase, banner, skill_file, output_file, skipped in phases_plan:
+        if skipped:
+            continue
+
+        resume_conv_id: str | None = None
+        if args.resume:
+            action, resume_conv_id = _resolve_resume_action(phase, output_file, existing_metrics, args.provider)
+            if action == "skip":
+                print(f"[llm:{phase}] --resume : {output_file.name} déjà complet, phase ignorée.")
+                continue
+
+        if phase == "triage":
+            compact_path = out_dir / "findings-compact.json"
+            if not compact_path.is_file() and not args.dry_run:
+                print(
+                    f"[ERREUR] {compact_path} introuvable. Exécutez d'abord la phase déterministe (sans --llm-only).",
+                    file=sys.stderr,
+                )
+                return 1
+
+        print("============================================================")
+        print(f" sec-audit — {banner}")
+        print("============================================================")
+        try:
+            invoke_llm_phase(
+                phase=phase,
+                skill_path=skill_file,
+                output_file=output_file,
+                target_repo=target_repo,
+                out_dir=out_dir,
+                provider=args.provider,
+                llm_cmd=args.llm_cmd,
+                model=args.model,
+                effort=args.effort,
+                timeout_str=args.timeout,
+                dry_run=args.dry_run,
+                resume_conversation_id=resume_conv_id,
+                full_audit=args.full,
+            )
+        except KeyboardInterrupt:
+            saved_after = load_metrics(out_dir).get("phases", {}).get(phase, {})
+            conv_hint = saved_after.get("conversation_id")
+            print(
+                f"\n[llm:{phase}] Interrompu par l'utilisateur (Ctrl+C). "
+                f"État sauvegardé dans {out_dir / 'llm-metrics.json'}"
+                + (f" (conversation_id={conv_hint})." if conv_hint else "."),
+                file=sys.stderr,
+            )
+            print(
+                f"[CONSEIL] Pour reprendre exactement là où l'audit s'est arrêté : "
+                f"sec-audit --resume --llm {args.provider or 'auto'} {target_repo}",
+                file=sys.stderr,
+            )
+            return 130
+        except Exception as exc:
+            failed_phases.append(phase)
+            print(f"[ERREUR][llm:{phase}] {exc}", file=sys.stderr)
+            if "content safety filters" in str(exc).lower():
+                print(
+                    "[CONSEIL] Faux positif du filtre de sécurité détecté. "
+                    "Relancez avec --resume et un autre modèle (--llm-model claude-sonnet-5-5-medium ou --llm claude).",
+                    file=sys.stderr,
+                )
+
+    final_metrics = load_metrics(out_dir)
+    totals = final_metrics.get("totals") or {}
+    if not args.dry_run and totals.get("total_tokens"):
+        cost_str = f", coût total=${totals['cost_usd']:.4f}" if isinstance(totals.get("cost_usd"), (int, float)) else ""
+        print(
+            f"[llm:total] Cumul phases LLM : durée={totals.get('duration_seconds', 0):.1f}s, "
+            f"tokens={totals.get('total_tokens', 0)} (in={totals.get('input_tokens', 0)}, "
+            f"out={totals.get('output_tokens', 0)}, cache={totals.get('cache_read_tokens', 0)}){cost_str}"
+        )
+
+    return 1 if failed_phases else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

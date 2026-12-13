@@ -1,0 +1,24 @@
+rules:
+  - id: sec-audit.python.tls-verify-disabled
+    languages: [python]
+    severity: ERROR
+    message: "Vérification TLS désactivée (verify=False) : expose la connexion aux attaques Man-in-the-Middle."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-295: Improper Certificate Validation"
+      owasp:
+        - "A07:2021 - Identification and Authentication Failures"
+    pattern-either:
+      - pattern: requests.$METHOD(..., verify=False, ...)
+      - pattern: httpx.$METHOD(..., verify=False, ...)
+
+  - id: sec-audit.js.tls-reject-unauthorized-false
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Validation de certificat TLS désactivée (rejectUnauthorized: false) : risque Man-in-the-Middle."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-295: Improper Certificate Validation"
+    pattern: "{ ..., rejectUnauthorized: false, ... }"

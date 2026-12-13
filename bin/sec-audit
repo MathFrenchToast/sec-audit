@@ -1,0 +1,607 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOL_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Subcommand: sec-audit issues <list|set> ...
+if [[ "${1:-}" == "issues" ]]; then
+    shift
+    SUBCMD="${1:-}"
+    if [[ "${SUBCMD}" != "list" && "${SUBCMD}" != "set" ]]; then
+        echo "Usage: sec-audit issues <list|set> [OPTIONS] [TARGET_REPO]" >&2
+        exit 2
+    fi
+    shift
+
+    ISSUES_TARGET=""
+    ISSUES_OUT=""
+    ISSUES_DB=""
+    ISSUES_STATUS=""
+    ISSUES_FORMAT="table"
+    ISSUES_FP=""
+    ISSUES_REASON=""
+    ISSUES_EXPIRES=""
+    ISSUES_RELATED=()
+
+    if [[ "${SUBCMD}" == "set" ]]; then
+        if [[ $# -lt 1 || "$1" == -* ]]; then
+            echo "Usage: sec-audit issues set <FINGERPRINT|F-NNN> --status <STATUS> [--reason TEXT] [--expires YYYY-MM-DD] [--related-file PATH] [TARGET_REPO]" >&2
+            exit 2
+        fi
+        ISSUES_FP="$1"
+        shift
+    fi
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --db) ISSUES_DB="$2"; shift 2 ;;
+            --out) ISSUES_OUT="$2"; shift 2 ;;
+            --status) ISSUES_STATUS="$2"; shift 2 ;;
+            --format) ISSUES_FORMAT="$2"; shift 2 ;;
+            --reason) ISSUES_REASON="$2"; shift 2 ;;
+            --expires) ISSUES_EXPIRES="$2"; shift 2 ;;
+            --related-file) ISSUES_RELATED+=(--related-file "$2"); shift 2 ;;
+            -h|--help)
+                echo "Usage:"
+                echo "  sec-audit issues list [--status NEW,OPEN,REOPENED] [--format table|json] [--db PATH] [--out DIR] [TARGET_REPO]"
+                echo "  sec-audit issues set <FP|F-NNN> --status FALSE_POSITIVE|ACCEPTED_RISK|OPEN|FIXED|NEEDS_RECHECK [--reason TEXT] [--expires YYYY-MM-DD] [--related-file PATH] [--db PATH] [TARGET_REPO]"
+                exit 0
+                ;;
+            -*)
+                echo "Option inconnue pour issues ${SUBCMD} : $1" >&2
+                exit 2
+                ;;
+            *)
+                ISSUES_TARGET="$1"
+                shift
+                ;;
+        esac
+    done
+
+    ISSUES_TARGET="${ISSUES_TARGET:-.}"
+    ISSUES_TARGET="$(cd "${ISSUES_TARGET}" && pwd -P)"
+    ISSUES_OUT="${ISSUES_OUT:-${ISSUES_TARGET}/.audit-report}"
+    ISSUES_DB="${ISSUES_DB:-${ISSUES_OUT}/sec-audit.db}"
+
+    if [[ "${SUBCMD}" == "list" ]]; then
+        LIST_ARGS=(--db "${ISSUES_DB}" --format "${ISSUES_FORMAT}")
+        if [[ -n "${ISSUES_STATUS}" ]]; then
+            LIST_ARGS+=(--status "${ISSUES_STATUS}")
+        fi
+        PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.issue_db list "${LIST_ARGS[@]}"
+        exit 0
+    fi
+
+    if [[ -z "${ISSUES_STATUS}" ]]; then
+        echo "Erreur : --status est requis avec 'sec-audit issues set'." >&2
+        exit 2
+    fi
+    SET_ARGS=(
+        --db "${ISSUES_DB}"
+        --fingerprint "${ISSUES_FP}"
+        --status "${ISSUES_STATUS}"
+        --src-dir "${ISSUES_TARGET}"
+        --out-dir "${ISSUES_OUT}"
+    )
+    if [[ -n "${ISSUES_REASON}" ]]; then
+        SET_ARGS+=(--reason "${ISSUES_REASON}")
+    fi
+    if [[ -n "${ISSUES_EXPIRES}" ]]; then
+        SET_ARGS+=(--expires "${ISSUES_EXPIRES}")
+    fi
+    if [[ "${#ISSUES_RELATED[@]}" -gt 0 ]]; then
+        SET_ARGS+=("${ISSUES_RELATED[@]}")
+    fi
+    PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.issue_db set "${SET_ARGS[@]}"
+    exit 0
+fi
+
+IMAGE_NAME="${SEC_AUDIT_IMAGE:-sec-audit:latest}"
+MODE="scan"
+OFFLINE=0
+NO_GITIGNORE=0
+NO_CACHE=0
+TARGET_REPO=""
+OUT_DIR=""
+DB_PATH=""
+FULL_AUDIT=0
+CUSTOM_RULES_DIR=""
+TRIVY_SEVERITY="HIGH,CRITICAL"
+PROJECT_NAME=""
+
+# Optional DAST (OWASP ZAP) options
+DAST_URL=""
+DAST_API=""
+DAST_API_FORMAT="openapi"
+DAST_IMAGE="${SEC_AUDIT_DAST_IMAGE:-ghcr.io/zaproxy/zaproxy:stable}"
+
+# LLM CLI orchestration options
+LLM_PROVIDER=""
+LLM_CMD=""
+LLM_MODEL=""
+LLM_EFFORT=""
+LLM_TIMEOUT="15m"
+LLM_ONLY=0
+RESUME=0
+SKIP_TRIAGE=0
+SKIP_LOGIC=0
+DRY_RUN_LLM=0
+
+usage() {
+    cat <<'EOF'
+Usage: sec-audit [OPTIONS] [TARGET_REPO]
+
+Audit de sécurité applicative clé en main (Gitleaks + Trivy + Opengrep + SARIF + SBOM + LLM CLI + HTML autonome).
+
+Modes:
+  (défaut)                Lance la phase déterministe (et les phases LLM + rapport final si --llm / --llm-cmd est fourni)
+  --build                 Construit l'image Docker all-in-one sec-audit
+  --update-db             Reconstruit l'image sans cache (met à jour trivy-db et opengrep-rules)
+  --finalize              Consolide findings-compact.json + TRIAGE.md + LOGIC_AUDIT.md en AUDIT_REPORT.html/.md
+
+Options de scan déterministe (Phase 1):
+  --offline               Mode 100 % hors ligne pour le scan Docker (--network none + Trivy --offline-scan --skip-db-update)
+  --no-gitignore          Désactive le respect par défaut de .gitignore (scanne aussi les fichiers ignorés/untracked)
+  --out DIR               Dossier de sortie (défaut: <TARGET_REPO>/.audit-report)
+  --db PATH               Chemin de la base SQLite d'issues (défaut: <OUT_DIR>/sec-audit.db ; utile en artifact CI)
+  --full                  Force une revue logique métier complète (ignore le mode incrémental par fichiers modifiés)
+  --custom-rules DIR      Monte un dossier de règles Opengrep métier supplémentaires
+  --severity LIST         Sévérités Trivy (défaut: HIGH,CRITICAL)
+  --name NAME             Nom du projet affiché dans les rapports
+  --image NAME            Nom/tag de l'image Docker (défaut: sec-audit:latest)
+  --no-cache              Force docker build --no-cache (avec --build)
+
+Options DAST dynamique optionnel (OWASP ZAP — nécessite une instance déployée/démarrée):
+  --dast-url URL          Scan passif rapide zap-baseline.py (~1-2 min, sûr sur local/staging)
+  --dast-api TARGET       Scan API zap-api-scan.py sur une URL ou un fichier local (local/staging uniquement)
+  --dast-api-format FMT   Format du schéma API : openapi | graphql | soap (défaut: openapi)
+  --dast-image IMAGE      Image Docker ZAP (défaut: ghcr.io/zaproxy/zaproxy:stable)
+
+Options LLM CLI headless (Phases 2 & 3 + consolidation finale automatique):
+  --llm PROVIDER          Provider CLI : agy | claude | opencode | auto (détecte agy -> claude -> opencode)
+  --llm-cmd CMD           Commande CLI LLM personnalisée (reçoit le prompt sur stdin ou via {prompt_file})
+  --llm-model MODEL       Modèle LLM passé au provider (--model / -m)
+  --llm-effort LEVEL      Niveau d'effort de raisonnement pour agy (low|medium|high|xhigh|max)
+  --llm-timeout DUR       Timeout par phase LLM (défaut: 15m ; ex. 600s, 20m)
+  --resume                Reprend automatiquement les phases manquantes ou une session LLM interrompue
+  --llm-only              Ignore la Phase 1 Docker et lance uniquement les phases LLM + --finalize
+  --skip-triage           Ignore la Phase 2 (01-triage-sast)
+  --skip-logic            Ignore la Phase 3 (02-business-logic)
+  --dry-run-llm           Affiche les commandes LLM exactes sans les exécuter
+
+  -h, --help              Affiche cette aide
+
+Exemples:
+  sec-audit /chemin/repo                         # Phase 1 déterministe uniquement (0 token)
+  sec-audit --llm agy /chemin/repo               # Audit complet end-to-end avec Antigravity CLI (agy -p)
+  sec-audit --llm claude /chemin/repo            # Audit complet end-to-end avec Claude Code (claude -p)
+  sec-audit --llm auto --offline /chemin/repo    # Scan Docker air-gapped + auto-détection CLI LLM
+  sec-audit --llm-cmd "gemini -p" /chemin/repo   # Audit complet avec une CLI personnalisée
+  sec-audit issues list /chemin/repo             # Lister les issues suivies dans la base SQLite
+  sec-audit issues set F-001 --status FALSE_POSITIVE --reason "Validé en amont" --related-file src/auth.py /chemin/repo
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build)
+            MODE="build"
+            shift
+            ;;
+        --update-db)
+            MODE="build"
+            NO_CACHE=1
+            shift
+            ;;
+        --finalize)
+            MODE="finalize"
+            shift
+            ;;
+        --offline)
+            OFFLINE=1
+            shift
+            ;;
+        --no-gitignore)
+            NO_GITIGNORE=1
+            shift
+            ;;
+        --no-cache)
+            NO_CACHE=1
+            shift
+            ;;
+        --out)
+            OUT_DIR="$2"
+            shift 2
+            ;;
+        --db)
+            DB_PATH="$2"
+            shift 2
+            ;;
+        --full)
+            FULL_AUDIT=1
+            shift
+            ;;
+        --custom-rules)
+            CUSTOM_RULES_DIR="$2"
+            shift 2
+            ;;
+        --severity)
+            TRIVY_SEVERITY="$2"
+            shift 2
+            ;;
+        --name)
+            PROJECT_NAME="$2"
+            shift 2
+            ;;
+        --image)
+            IMAGE_NAME="$2"
+            shift 2
+            ;;
+        --dast-url)
+            DAST_URL="$2"
+            shift 2
+            ;;
+        --dast-api)
+            DAST_API="$2"
+            shift 2
+            ;;
+        --dast-api-format)
+            DAST_API_FORMAT="$2"
+            shift 2
+            ;;
+        --dast-image)
+            DAST_IMAGE="$2"
+            shift 2
+            ;;
+        --llm)
+            LLM_PROVIDER="$2"
+            shift 2
+            ;;
+        --llm-cmd)
+            LLM_CMD="$2"
+            shift 2
+            ;;
+        --llm-model)
+            LLM_MODEL="$2"
+            shift 2
+            ;;
+        --llm-effort)
+            LLM_EFFORT="$2"
+            shift 2
+            ;;
+        --llm-timeout)
+            LLM_TIMEOUT="$2"
+            shift 2
+            ;;
+        --resume)
+            RESUME=1
+            shift
+            ;;
+        --llm-only)
+            LLM_ONLY=1
+            shift
+            ;;
+        --skip-triage)
+            SKIP_TRIAGE=1
+            shift
+            ;;
+        --skip-logic)
+            SKIP_LOGIC=1
+            shift
+            ;;
+        --dry-run-llm)
+            DRY_RUN_LLM=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "Option inconnue : $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            if [[ -n "${TARGET_REPO}" ]]; then
+                echo "Erreur : plusieurs dossiers cibles fournis." >&2
+                exit 2
+            fi
+            TARGET_REPO="$1"
+            shift
+            ;;
+    esac
+done
+
+ensure_docker() {
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "Erreur : Docker est requis pour exécuter sec-audit." >&2
+        exit 1
+    fi
+}
+
+build_image() {
+    ensure_docker
+    local build_args=()
+    if [[ "${NO_CACHE}" == "1" ]]; then
+        build_args+=(--no-cache)
+    fi
+    echo "[sec-audit] Construction de l'image Docker ${IMAGE_NAME}..."
+    docker build "${build_args[@]}" -t "${IMAGE_NAME}" "${TOOL_ROOT}"
+}
+
+run_finalize() {
+    if command -v python3 >/dev/null 2>&1 && [[ -d "${TOOL_ROOT}/src/sec_audit" ]]; then
+        if [[ -f "${OUT_DIR}/TRIAGE.md" && -f "${OUT_DIR}/findings-compact.json" ]]; then
+            local triage_args=(
+                --db "${DB_PATH}"
+                --out-dir "${OUT_DIR}"
+                --src-dir "${TARGET_REPO}"
+                --project-name "${PROJECT_NAME}"
+            )
+            if [[ "${NO_GITIGNORE}" == "1" ]]; then
+                triage_args+=(--no-gitignore)
+            fi
+            PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.issue_db apply-triage "${triage_args[@]}" || true
+        fi
+        PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.render_report \
+            --out-dir "${OUT_DIR}" \
+            --project-name "${PROJECT_NAME}" \
+            --final
+        return 0
+    fi
+    ensure_docker
+    docker run --rm \
+        --user "$(id -u):$(id -g)" \
+        -e "SEC_AUDIT_PROJECT_NAME=${PROJECT_NAME}" \
+        -v "${OUT_DIR}:/out" \
+        "${IMAGE_NAME}" finalize
+}
+
+sync_issue_db() {
+    if command -v python3 >/dev/null 2>&1 && [[ -d "${TOOL_ROOT}/src/sec_audit" ]] && [[ -f "${OUT_DIR}/findings-compact.json" ]]; then
+        local sync_args=(
+            --db "${DB_PATH}"
+            --out-dir "${OUT_DIR}"
+            --src-dir "${TARGET_REPO}"
+            --project-name "${PROJECT_NAME}"
+        )
+        if [[ "${NO_GITIGNORE}" == "1" ]]; then
+            sync_args+=(--no-gitignore)
+        fi
+        PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.issue_db sync "${sync_args[@]}"
+        PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.render_report \
+            --out-dir "${OUT_DIR}" \
+            --project-name "${PROJECT_NAME}"
+    fi
+}
+
+run_dast_zap() {
+    ensure_docker
+    local zap_ran=0
+
+    if [[ -n "${DAST_URL}" ]]; then
+        echo "============================================================"
+        echo " sec-audit — Phase 1b : DAST passif (OWASP ZAP Baseline)"
+        echo " Cible : ${DAST_URL}"
+        echo "============================================================"
+        local zap_net=()
+        if [[ "${DAST_URL}" =~ ^https?://(localhost|127\.0\.0\.1|\[::1\])([:/]|$) ]]; then
+            zap_net=(--network host)
+        fi
+        local zap_rc=0
+        docker run --rm \
+            "${zap_net[@]}" \
+            -v "${OUT_DIR}:/zap/wrk/:rw" \
+            "${DAST_IMAGE}" \
+            zap-baseline.py \
+            -t "${DAST_URL}" \
+            -J zap-baseline.json \
+            -r zap-baseline.html || zap_rc=$?
+        if [[ "${zap_rc}" -ge 3 ]]; then
+            echo "[WARN] OWASP ZAP baseline a retourné une erreur (code ${zap_rc})." >&2
+        fi
+        zap_ran=1
+    fi
+
+    if [[ -n "${DAST_API}" ]]; then
+        echo "============================================================"
+        echo " sec-audit — Phase 1b : DAST API (OWASP ZAP API Scan)"
+        echo " Cible  : ${DAST_API} (format=${DAST_API_FORMAT})"
+        echo "============================================================"
+        local zap_net=()
+        local api_target="${DAST_API}"
+        local extra_mounts=()
+        if [[ -f "${DAST_API}" ]]; then
+            local abs_spec
+            abs_spec="$(cd "$(dirname "${DAST_API}")" && pwd -P)/$(basename "${DAST_API}")"
+            extra_mounts+=(-v "${abs_spec}:/zap/wrk/$(basename "${DAST_API}"):ro")
+            api_target="/zap/wrk/$(basename "${DAST_API}")"
+            zap_net=(--network host)
+        elif [[ "${DAST_API}" =~ ^https?://(localhost|127\.0\.0\.1|\[::1\])([:/]|$) ]]; then
+            zap_net=(--network host)
+        fi
+        local zap_rc=0
+        docker run --rm \
+            "${zap_net[@]}" \
+            -v "${OUT_DIR}:/zap/wrk/:rw" \
+            "${extra_mounts[@]}" \
+            "${DAST_IMAGE}" \
+            zap-api-scan.py \
+            -t "${api_target}" \
+            -f "${DAST_API_FORMAT}" \
+            -J zap-api.json \
+            -r zap-api.html || zap_rc=$?
+        if [[ "${zap_rc}" -ge 3 ]]; then
+            echo "[WARN] OWASP ZAP API scan a retourné une erreur (code ${zap_rc})." >&2
+        fi
+        zap_ran=1
+    fi
+
+    if [[ "${zap_ran}" == "1" ]]; then
+        echo "[sec-audit] Re-normalisation incluant les alertes DAST OWASP ZAP..."
+        if command -v python3 >/dev/null 2>&1 && [[ -d "${TOOL_ROOT}/src/sec_audit" ]]; then
+            PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.normalize \
+                --src-dir "${TARGET_REPO}" \
+                --out-dir "${OUT_DIR}" \
+                --project-name "${PROJECT_NAME}"
+            PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.render_report \
+                --out-dir "${OUT_DIR}" \
+                --project-name "${PROJECT_NAME}"
+        fi
+    fi
+}
+
+run_llm_phases() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "Erreur : python3 est requis sur l'hôte pour orchestrer la CLI LLM." >&2
+        exit 1
+    fi
+
+    local llm_args=(
+        --target-repo "${TARGET_REPO}"
+        --out-dir "${OUT_DIR}"
+        --skills-dir "${TOOL_ROOT}/skills"
+        --timeout "${LLM_TIMEOUT}"
+    )
+
+    if [[ -n "${LLM_PROVIDER}" && "${LLM_PROVIDER}" != "none" ]]; then
+        llm_args+=(--provider "${LLM_PROVIDER}")
+    fi
+    if [[ -n "${LLM_CMD}" ]]; then
+        llm_args+=(--llm-cmd "${LLM_CMD}")
+    fi
+    if [[ -n "${LLM_MODEL}" ]]; then
+        llm_args+=(--model "${LLM_MODEL}")
+    fi
+    if [[ -n "${LLM_EFFORT}" ]]; then
+        llm_args+=(--effort "${LLM_EFFORT}")
+    fi
+    if [[ "${RESUME}" == "1" ]]; then
+        llm_args+=(--resume)
+    fi
+    if [[ "${FULL_AUDIT}" == "1" ]]; then
+        llm_args+=(--full)
+    fi
+    if [[ "${SKIP_TRIAGE}" == "1" ]]; then
+        llm_args+=(--skip-triage)
+    fi
+    if [[ "${SKIP_LOGIC}" == "1" ]]; then
+        llm_args+=(--skip-logic)
+    fi
+    if [[ "${DRY_RUN_LLM}" == "1" ]]; then
+        llm_args+=(--dry-run)
+    fi
+
+    PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.llm_runner "${llm_args[@]}"
+}
+
+if [[ "${MODE}" == "build" ]]; then
+    build_image
+    exit 0
+fi
+
+TARGET_REPO="${TARGET_REPO:-.}"
+if [[ ! -d "${TARGET_REPO}" ]]; then
+    echo "Erreur : dossier cible inexistant (${TARGET_REPO})." >&2
+    exit 1
+fi
+TARGET_REPO="$(cd "${TARGET_REPO}" && pwd -P)"
+PROJECT_NAME="${PROJECT_NAME:-$(basename "${TARGET_REPO}")}"
+OUT_DIR="${OUT_DIR:-${TARGET_REPO}/.audit-report}"
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd -P)"
+DB_PATH="${DB_PATH:-${OUT_DIR}/sec-audit.db}"
+
+if [[ "${MODE}" == "finalize" ]]; then
+    run_finalize
+    exit 0
+fi
+
+HAS_LLM=0
+if [[ ( -n "${LLM_PROVIDER}" && "${LLM_PROVIDER}" != "none" ) || -n "${LLM_CMD}" ]]; then
+    HAS_LLM=1
+fi
+
+if [[ "${LLM_ONLY}" == "1" && "${HAS_LLM}" == "0" ]]; then
+    echo "Erreur : --llm-only requiert --llm <agy|claude|opencode|auto> ou --llm-cmd <cmd>." >&2
+    exit 2
+fi
+
+# Phase 1: Scan déterministe Docker
+SKIP_PHASE1="${LLM_ONLY}"
+if [[ "${RESUME}" == "1" && -s "${OUT_DIR}/findings-compact.json" ]]; then
+    echo "[sec-audit] --resume : findings-compact.json déjà présent, Phase 1 ignorée."
+    SKIP_PHASE1=1
+fi
+
+if [[ "${SKIP_PHASE1}" != "1" ]]; then
+    ensure_docker
+    if ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
+        echo "[sec-audit] Image ${IMAGE_NAME} absente localement. Construction initiale..."
+        build_image
+    fi
+
+    DOCKER_ARGS=(
+        --rm
+        --user "$(id -u):$(id -g)"
+        -e "SEC_AUDIT_PROJECT_NAME=${PROJECT_NAME}"
+        -e "SEC_AUDIT_OFFLINE=${OFFLINE}"
+        -e "SEC_AUDIT_NO_GITIGNORE=${NO_GITIGNORE}"
+        -e "SEC_AUDIT_TRIVY_SEVERITY=${TRIVY_SEVERITY}"
+        -v "${TARGET_REPO}:/src:ro"
+        -v "${OUT_DIR}:/out"
+    )
+
+    if [[ "${OFFLINE}" == "1" ]]; then
+        DOCKER_ARGS+=(--network none)
+    fi
+
+    # Support Git submodules / worktrees where .git is a pointer file outside TARGET_REPO
+    if [[ -f "${TARGET_REPO}/.git" ]] && command -v git >/dev/null 2>&1; then
+        RESOLVED_GIT_DIR="$(git -C "${TARGET_REPO}" rev-parse --absolute-git-dir 2>/dev/null || true)"
+        if [[ -n "${RESOLVED_GIT_DIR}" && -d "${RESOLVED_GIT_DIR}" ]]; then
+            DOCKER_ARGS+=(
+                -e "SEC_AUDIT_GIT_DIR=/gitdir"
+                -v "${RESOLVED_GIT_DIR}:/gitdir:ro"
+            )
+        fi
+    fi
+
+    if [[ -n "${CUSTOM_RULES_DIR}" ]]; then
+        if [[ ! -d "${CUSTOM_RULES_DIR}" ]]; then
+            echo "Erreur : dossier de règles custom inexistant (${CUSTOM_RULES_DIR})." >&2
+            exit 1
+        fi
+        CUSTOM_RULES_DIR="$(cd "${CUSTOM_RULES_DIR}" && pwd -P)"
+        DOCKER_ARGS+=(-v "${CUSTOM_RULES_DIR}:/custom-rules:ro")
+    fi
+
+    docker run "${DOCKER_ARGS[@]}" "${IMAGE_NAME}" scan
+fi
+
+# Phase 1b (optionnelle): DAST dynamique OWASP ZAP sur une instance déjà démarrée
+if [[ -n "${DAST_URL}" || -n "${DAST_API}" ]]; then
+    run_dast_zap
+fi
+
+# Synchronisation base SQLite locale + export JSON issues-state.json + calcul du delta
+if [[ "${SKIP_PHASE1}" != "1" || -n "${DAST_URL}" || -n "${DAST_API}" ]]; then
+    sync_issue_db
+fi
+
+# Phases 2 & 3 + Consolidation finale (si --llm ou --llm-cmd actif)
+if [[ "${HAS_LLM}" == "1" ]]; then
+    LLM_RC=0
+    run_llm_phases || LLM_RC=$?
+    if [[ "${DRY_RUN_LLM}" != "1" && "${LLM_RC}" != "130" ]]; then
+        echo "============================================================"
+        echo " sec-audit — Phase 4 : Consolidation du rapport final"
+        echo "============================================================"
+        if [[ -f "${OUT_DIR}/findings-compact.json" || -f "${OUT_DIR}/TRIAGE.md" || -f "${OUT_DIR}/LOGIC_AUDIT.md" ]]; then
+            run_finalize
+        fi
+    fi
+    exit "${LLM_RC}"
+fi

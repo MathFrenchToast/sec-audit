@@ -1,0 +1,132 @@
+rules:
+  - id: sec-audit.js.log-http-headers-or-env
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Journalisation directe d'en-têtes HTTP, cookies ou variables d'environnement : risque de fuite d'Authorization/JWT/secrets dans les logs (CWE-532). Configurez une rédaction explicite ou loguez uniquement des champs non sensibles."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-532: Insertion of Sensitive Information into Log File"
+      owasp:
+        - "A09:2021 - Security Logging and Monitoring Failures"
+    patterns:
+      - pattern-either:
+          - pattern: $LOGGER.$METHOD(..., $REQ.headers, ...)
+          - pattern: $LOGGER.$METHOD(..., $REQ.headers[$KEY], ...)
+          - pattern: $LOGGER.$METHOD(..., $REQ.headers.authorization, ...)
+          - pattern: $LOGGER.$METHOD(..., $REQ.cookies, ...)
+          - pattern: '$LOGGER.$METHOD(..., { ..., headers: $REQ.headers, ... }, ...)'
+          - pattern: '$LOGGER.$METHOD(..., { ..., authorization: $AUTH, ... }, ...)'
+          - pattern: '$LOGGER.$METHOD(..., { ..., cookie: $COOKIE, ... }, ...)'
+          - pattern: $LOGGER.$METHOD(..., process.env, ...)
+      - metavariable-regex:
+          metavariable: $LOGGER
+          regex: (?i)^(.*logger|log|console)$
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(log|debug|info|warn|error|verbose|trace|fatal)$
+
+  - id: sec-audit.js.log-sensitive-variable
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: "Journalisation potentielle d'une variable sensible ($VAR) : risque de fuite de secret/jeton/mot de passe dans les logs (CWE-532)."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-532: Insertion of Sensitive Information into Log File"
+      owasp:
+        - "A09:2021 - Security Logging and Monitoring Failures"
+    patterns:
+      - pattern-either:
+          - pattern: $LOGGER.$METHOD(..., $VAR, ...)
+          - pattern: '$LOGGER.$METHOD(..., { ..., $KEY: $VAR, ... }, ...)'
+      - metavariable-regex:
+          metavariable: $LOGGER
+          regex: (?i)^(.*logger|log|console)$
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(log|debug|info|warn|error|verbose|trace|fatal)$
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i)^([a-z0-9_$.]*\.)?(password|passwd|pwd|secret|api_?key|access_?token|refresh_?token|auth_?token|id_?token|bearer_?token|jwt_?token|jwt|private_?key|client_?secret|authorization)$
+
+  - id: sec-audit.python.log-headers-or-env
+    languages: [python]
+    severity: ERROR
+    message: "Journalisation directe d'en-têtes HTTP, cookies ou variables d'environnement en Python (CWE-532) : masquez Authorization, cookies et secrets avant journalisation."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-532: Insertion of Sensitive Information into Log File"
+      owasp:
+        - "A09:2021 - Security Logging and Monitoring Failures"
+    patterns:
+      - pattern-either:
+          - pattern: $LOGGER.$METHOD(..., $REQ.headers, ...)
+          - pattern: $LOGGER.$METHOD(..., $REQ.cookies, ...)
+          - pattern: $LOGGER.$METHOD(..., os.environ, ...)
+      - metavariable-regex:
+          metavariable: $LOGGER
+          regex: (?i)^(.*logger|logging|log)$
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(debug|info|warning|warn|error|critical|exception|log)$
+
+  - id: sec-audit.python.log-sensitive-variable
+    languages: [python]
+    severity: WARNING
+    message: "Journalisation potentielle d'une variable sensible ($VAR) en Python (CWE-532) : masquez mots de passe, jetons et clés API."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-532: Insertion of Sensitive Information into Log File"
+      owasp:
+        - "A09:2021 - Security Logging and Monitoring Failures"
+    patterns:
+      - pattern: $LOGGER.$METHOD(..., $VAR, ...)
+      - metavariable-regex:
+          metavariable: $LOGGER
+          regex: (?i)^(.*logger|logging|log)$
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(debug|info|warning|warn|error|critical|exception|log)$
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i)^([a-z0-9_.]*\.)?(password|passwd|secret|api_?key|access_?token|refresh_?token|auth_?token|jwt|private_?key|authorization)$
+
+  - id: sec-audit.php.log-headers-or-env
+    languages: [php]
+    severity: ERROR
+    message: "Journalisation directe d'en-têtes HTTP ou superglobales $_SERVER/$_ENV en PHP (CWE-532) : configurez un processeur de rédaction sur le logger."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-532: Insertion of Sensitive Information into Log File"
+      owasp:
+        - "A09:2021 - Security Logging and Monitoring Failures"
+    patterns:
+      - pattern-either:
+          - pattern: $LOGGER->$METHOD(..., $REQ->headers, ...)
+          - pattern: $LOGGER->$METHOD(..., $_SERVER, ...)
+          - pattern: $LOGGER->$METHOD(..., $_ENV, ...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(debug|info|notice|warning|error|critical|alert|emergency|log)$
+
+  - id: sec-audit.php.log-sensitive-variable
+    languages: [php]
+    severity: WARNING
+    message: "Journalisation potentielle d'une variable sensible ($VAR) en PHP (CWE-532) : masquez mots de passe, jetons et clés API."
+    metadata:
+      category: security
+      cwe:
+        - "CWE-532: Insertion of Sensitive Information into Log File"
+      owasp:
+        - "A09:2021 - Security Logging and Monitoring Failures"
+    patterns:
+      - pattern-either:
+          - pattern: $LOGGER->$METHOD(..., $VAR, ...)
+          - pattern: error_log($VAR)
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: (?i)^\$(password|passwd|secret|api_?key|access_?token|refresh_?token|auth_?token|jwt|private_?key|authorization)$
