@@ -33,22 +33,22 @@ Il combine :
 
 ### 2. Lancer l'audit complet en 1 commande (Déterministe + LLM CLI + Rapport final)
 
-`sec-audit` pilote directement votre agent LLM en mode headless **lecture seule** (`agy`, `claude -p`, `opencode`, ou commande personnalisée), capture `TRIAGE.md` et `LOGIC_AUDIT.md`, puis génère automatiquement `AUDIT_REPORT.html` et `AUDIT_REPORT.md` :
+`sec-audit` pilote directement votre agent LLM en mode headless (`agy`, `claude -p`, `opencode`, ou commande personnalisée), capture `TRIAGE.md` et `LOGIC_AUDIT.md`, puis génère automatiquement `AUDIT_REPORT.html` et `AUDIT_REPORT.md` :
 
 ```bash
-# Avec Antigravity CLI (agy -p)
+# Avec Antigravity CLI (agy -p --sandbox + liste blanche de commandes de lecture)
 ./bin/sec-audit --llm agy /chemin/vers/mon-repo
 
-# Avec Claude Code (claude -p --allowedTools "Read,Glob,Grep")
+# Avec Claude Code (claude -p --restricted --strict-mcp-config --allowedTools "Read,Glob,Grep")
 ./bin/sec-audit --llm claude /chemin/vers/mon-repo
 
-# Avec OpenCode (opencode run)
-./bin/sec-audit --llm opencode /chemin/vers/mon-repo
-
-# Auto-détection du CLI disponible sur le poste (agy -> claude -> opencode)
+# Auto-détection du CLI restreint disponible sur le poste (agy -> claude ; n'inclut jamais opencode)
 ./bin/sec-audit --llm auto /chemin/vers/mon-repo
 
-# Avec une CLI personnalisée (lit le prompt sur stdin ou via {prompt_file})
+# Avec OpenCode (choix explicite uniquement — non garanti lecture seule, voir section Sécurité)
+./bin/sec-audit --llm opencode /chemin/vers/mon-repo
+
+# Avec une CLI personnalisée (lit le prompt sur stdin ou via {prompt_file} — aucune restriction appliquée)
 ./bin/sec-audit --llm-cmd "gemini -p" /chemin/vers/mon-repo
 ```
 
@@ -56,10 +56,38 @@ Options LLM utiles :
 * `--llm-model MODEL` : force le modèle (`--model` pour `agy`/`claude`, `-m` pour `opencode`). Exemples `agy` : `gemini-4-carbon-medium`, `gemini-4-neon-high`, `claude-sonnet-5-5-medium`.
 * `--llm-effort LEVEL` : niveau de raisonnement pour `agy` (`low`, `medium`, `high`, `xhigh`, `max`).
 * `--llm-timeout 15m` : timeout par phase LLM (défaut : `15m`).
-* `--resume` : **reprise automatique** (saute les phases déjà produites dans `.audit-report/` et reprend une conversation `agy`/`claude` interrompue par `Ctrl+C` ou timeout via son `conversation_id`/`session_id`).
+* `--resume` : **reprise automatique** (saute uniquement les phases dont le `run_id` correspond au run courant, et reprend une conversation `agy`/`claude` interrompue via son `conversation_id`/`session_id`).
 * `--llm-only` : ignore la Phase 1 Docker si `findings-compact.json` existe déjà, et relance uniquement les phases LLM + consolidation finale.
 * `--skip-triage` / `--skip-logic` : n'exécuter qu'une des deux phases LLM.
+* `--require-llm` : fait échouer la commande avec le code `4` si une phase LLM échoue (par défaut, un échec LLM émet un avertissement et poursuit vers la consolidation et le gate).
 * `--dry-run-llm` : afficher les commandes CLI exactes sans appeler le LLM.
+
+### Gate CI (fail-closed) & codes de sortie
+
+Par défaut, `sec-audit` fonctionne en mode **fail-closed** sur les scanners déterministes : si un scanner échoue (`error`) ou ne produit pas son SARIF (`missing`), la commande retourne le code `3` (sauf avec `--allow-scanner-failure`).
+
+```bash
+# Bloquer la CI sur toute nouvelle vulnérabilité >= HIGH ou tout secret actif
+./bin/sec-audit --offline --fail-on new:HIGH,secret:any /chemin/vers/mon-repo
+
+# Bloquer sur toute issue active >= MEDIUM (hors décisions humaines FALSE_POSITIVE / ACCEPTED_RISK)
+./bin/sec-audit --offline --fail-on open:MEDIUM /chemin/vers/mon-repo
+```
+
+Spécifications `--fail-on SPEC` (séparées par des virgules, défaut `none`) :
+* `new:<SEV>` : issues `NEW` ou `REOPENED` de sévérité ≥ `<SEV>` (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`).
+* `open:<SEV>` : toute issue active de sévérité ≥ `<SEV>`.
+* `secret:any` : tout secret actif.
+* Seule une **décision humaine** (`sec-audit issues set ... --status FALSE_POSITIVE|ACCEPTED_RISK`) exempte une issue du gate ; un faux positif suggéré par le LLM (`LLM_FALSE_POSITIVE`) n'exempte jamais une issue.
+
+| Code de sortie | Signification |
+| :---: | :--- |
+| `0` | Audit OK (scanners valides et gate `--fail-on` passé) |
+| `1` | Gate CI échoué (`--fail-on`, détails dans `.audit-report/gate.json`) |
+| `2` | Erreur d'usage (option invalide, `--fail-on` malformé, date `--expires` invalide) |
+| `3` | Échec ou absence d'un scanner déterministe (fail-closed, désactivable via `--allow-scanner-failure`) |
+| `4` | Échec d'une phase LLM (uniquement si `--require-llm` est activé ; sinon simple avertissement) |
+| `130` | Interruption utilisateur (`Ctrl+C`) |
 
 ### Exclusions de fichiers non pertinents
 * **`.gitignore` respecté par défaut** : Opengrep (y compris sur les sous-modules Git), Trivy, Gitleaks `dir` et le suivi de hashs `issue_db` honorent automatiquement le `.gitignore` du dépôt (désactivable ponctuellement via `--no-gitignore`).
@@ -70,7 +98,7 @@ Options LLM utiles :
 À chaque scan, `sec-audit` synchronise automatiquement les findings dans une base SQLite légère (`.audit-report/sec-audit.db`, surchargeable via `--db PATH` pour réutilisation en artifact CI) et exporte un instantané lisible `.audit-report/issues-state.json` :
 * **Empreintes stables** (`fingerprint` SHA-256 résilient aux décalages de lignes).
 * **Cycle de vie automatique** : `NEW`, `OPEN`, `REOPENED`, `FIXED` (auto-clôturée si le scanner a tourné), `FALSE_POSITIVE`, `ACCEPTED_RISK`, `NEEDS_RECHECK`.
-* **Boucle Phase 2 → BDD → HTML** : lors de la consolidation (`--finalize` ou fin des phases LLM), les verdicts de `TRIAGE.md` sont appliqués automatiquement (sans écraser les décisions humaines). Les **faux positifs purs** sont masqués par défaut derrière une case à cocher dans `AUDIT_REPORT.html`, tandis que les alertes **`NON ATTEIGNABLE` avec purge recommandée** (ex. dépendance inutilisée ou branche morte de lockfile) restent **toujours visibles** avec un badge `HYGIÈNE / PURGE` et un encart dédié.
+* **Boucle Phase 2 → BDD → HTML (résistante aux injections de prompt)** : lors de la consolidation (`--finalize` ou fin des phases LLM), `TRIAGE.md` est vérifié par `run_id` et apparié par `fingerprint` stable (jamais appliqué s'il date d'un run précédent). Un verdict LLM `FAUX_POSITIF` ou `NON_ATTEIGNABLE` exige un champ `evidence` vérifié de façon déterministe sur disque (sinon rétrogradé en `A_CONFIRMER`). Un `FAUX_POSITIF` LLM reste une **suggestion** (`triage_status = LLM_FALSE_POSITIVE`, le `status` reste actif) : les alertes `< HIGH` peuvent être masquées par défaut dans `AUDIT_REPORT.html`, tandis que les `HIGH`/`CRITICAL` restent **visibles** (badge `FP suggéré par LLM : à confirmer`) et comptent pour le gate tant qu'un humain ne les a pas confirmées via `sec-audit issues set ... --status FALSE_POSITIVE`. Les alertes `NON ATTEIGNABLE` avec purge recommandée restent toujours visibles (`HYGIÈNE / PURGE`).
 * **Invalidation multi-fichiers** : si un fichier lié (`--related-file`) change de hash SHA-256 ou si une date `--expires` expire, une issue mémorisée repasse automatiquement en `NEEDS_RECHECK`.
 * **Analyse incrémentale** : les phases LLM se concentrent sur le delta (`NEW`/`REOPENED`/`NEEDS_RECHECK` et fichiers modifiés comme points d'entrée multi-fichiers ; bascule automatique en revue complète si un fichier socle auth/security/route change ou via `--full`).
 
@@ -120,21 +148,33 @@ Ouvrez `.audit-report/AUDIT_REPORT.html` dans n'importe quel navigateur (aucune 
 | Fichier | Rôle |
 | :--- | :--- |
 | `gitleaks.sarif`, `trivy.sarif`, `opengrep.sarif` | Rapports bruts standards **SARIF 2.1.0** (compatibles DefectDojo / GitHub Code Scanning). |
+| `scan-manifest.json` | Manifeste d'exécution Phase 1 : codes de sortie, durées, versions/digests épinglés, `rules_ref`, exclusions et `files_in_error` Opengrep. |
+| `gate.json` | Résultat structuré de l'évaluation du gate CI (`--fail-on`) et du contrôle fail-closed. |
 | `sbom.cdx.json` | Inventaire logiciel **CycloneDX** avec vulnérabilités (conformité CRA / Dependency-Track). |
-| `findings-compact.json` | Findings normalisés, dédoublonnés, avec extraits courts et secrets masqués (entrée LLM). |
+| `findings-compact.json` | Findings normalisés, dédoublonnés, avec extraits courts assainis et secrets masqués (entrée LLM). |
 | `SUMMARY.md` & `audit-report.html` | Synthèse immédiate post-scan (HTML autonome, zéro CDN). |
-| `TRIAGE.md` & `LOGIC_AUDIT.md` | Analyses produites par les skills LLM. |
+| `TRIAGE.md` & `LOGIC_AUDIT.md` | Analyses produites par les skills LLM (liées au `run_id` courant ; versions précédentes archivées dans `previous/`). |
 | `llm-metrics.json` | Suivi des tokens (`input`/`output`/`cache`/`total`), durées, coûts et `conversation_id` (utilisé par `--resume`). |
 | `sec-audit.db` & `issues-state.json` | Base SQLite locale + export JSON du suivi d'issues (historique des runs, empreintes, hashs multi-fichiers, statuts `NEW`/`FIXED`/`FALSE_POSITIVE`). |
-| `AUDIT_REPORT.md` & `AUDIT_REPORT.html` | Rapport final consolidé avec bandeau Delta + encart tokens/durée/coût (après `--finalize` ou fin des phases LLM). |
+| `AUDIT_REPORT.md` & `AUDIT_REPORT.html` | Rapport final consolidé avec bandeau Delta + traçabilité scanners + encart tokens/durée/coût. |
+| `.gitignore` | Créé automatiquement (`*`) dans `.audit-report/` pour éviter tout commit accidentel. |
 
 ---
 
 ## Sécurité & bonnes pratiques de stockage
 
-### Protection intégrée pendant l'audit
-* **Dépôt monté en lecture seule (`:ro`)** : la Phase 1 Docker et les Phases 2/3 LLM (`--sandbox` + `write_file(*)` bloqué sur `agy`, `--allowedTools Read,Glob,Grep` sur `claude`) ne modifient aucun fichier du dépôt audité.
-* **Masquage des secrets** : Gitleaks tourne toujours avec `--redact`, `normalize.py` ne lit jamais le contenu des fichiers sur les alertes `secret` (`[REDACTED]`), et les skills interdisent d'afficher toute valeur brute de secret.
+### Protection intégrée pendant l'audit & limites réelles par adaptateur LLM
+* **Phase 1 déterministe** : le dépôt est monté en lecture seule (`:ro`) dans Docker ; toutes les images (`trivy`, `gitleaks`, `python:3.12-slim`, `zaproxy`), le binaire Opengrep (`sha256sum -c`) et `opengrep-rules` (SHA de commit) sont **épinglés** pour protéger la chaîne d'approvisionnement.
+* **Masquage des secrets** : Gitleaks tourne avec `--redact`, `normalize.py` classe en `secret` les règles contenant `password`/`token`/`credential`/`hardcoded` ou CWE-798/259/321 (jamais lus sur disque), et applique un masqueur (`redact_snippet`) sur tous les autres snippets (affectations littérales sensibles, clés AWS/GitHub/Slack/PEM, chaînes haute entropie ≥ 20 car.).
+* **Résistance aux injections de prompt** : la règle custom `rulesets/custom/prompt-injection-comments.yaml` (CWE-1427) détecte les commentaires ciblant un relecteur automatisé, et un faux positif LLM ne peut jamais supprimer une issue `HIGH`/`CRITICAL` ni contourner `--fail-on`.
+* **Garanties réelles des adaptateurs LLM (Phases 2 & 3)** :
+
+| Adaptateur | Confinement appliqué par `sec-audit` | Limites connues |
+| :--- | :--- | :--- |
+| **`claude`** | `--restricted --strict-mcp-config --allowedTools Read,Glob,Grep` + `--settings` refusant la lecture des fichiers de secrets (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*.tfstate*`, `.npmrc`, `.pypirc`, `.netrc`) + `--add-dir` si sortie externe. Repli automatique sur `--setting-sources user --strict-mcp-config` avec avertissement si `--restricted` absent. | Dépend de la prise en charge des flags par la version locale de Claude Code. |
+| **`agy`** | `--sandbox` (isolation réseau sortant par défaut + chemins hôte sensibles masqués) + `--settings` éphémère : `write_file(*)`, `read_url(*)` et `read_file` sur fichiers de secrets refusés, liste blanche stricte de commandes (`rg`, `grep`, `ls`, `cat`, `head`, `tail`, `wc`, `git ls-files/log/show`, `find`), refus `-delete`/`-exec`. | Le répertoire projet reste monté dans le sandbox OS ; l'interdiction d'écriture repose sur les règles de permission d'`agy`. |
+| **`opencode`** | Exclu de `--llm auto`. Avertissement explicite + injection best-effort de `OPENCODE_CONFIG_CONTENT` (`edit`/`bash`/`shell`/`webfetch` à `deny`). | **Non garanti lecture seule** : peut charger la configuration locale du dépôt audité ; à éviter sur un dépôt non fiable. |
+| **`--llm-cmd`** | **Aucune restriction** appliquée par `sec-audit`. | L'utilisateur est responsable du confinement de sa commande personnalisée. |
 
 ### Faut-il pousser `.audit-report/` (JSON / SQLite) dans Git ?
 
@@ -151,7 +191,8 @@ Ouvrez `.audit-report/AUDIT_REPORT.html` dans n'importe quel navigateur (aucune 
 
 ---
 
-## Documentation projet
+## Documentation projet & Licence
 
 * Plan et suivi : [doc/tasks.md](doc/tasks.md)
 * Décisions d'architecture et sources officielles : [doc/adr.md](doc/adr.md)
+* Licence : [MIT](LICENSE)

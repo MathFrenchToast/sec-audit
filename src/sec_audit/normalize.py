@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from collections import Counter
 from datetime import datetime, timezone
@@ -14,8 +15,52 @@ SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 ZAP_RISKCODE_MAP = {"3": "HIGH", "2": "MEDIUM", "1": "LOW", "0": "INFO"}
 CWE_PATTERN = re.compile(r"CWE-\d+", re.IGNORECASE)
 HTML_TAG_RE = re.compile(r"<[^>]+>")
+SECRET_RULE_ID_RE = re.compile(
+    r"(?i)(secret|password|passwd|credential|token|api[-_]?key|private[-_]?key|hmac[-_]?key|hardcoded)"
+)
+SECRET_CWES = frozenset({"CWE-798", "CWE-259", "CWE-321"})
+LITERAL_ASSIGN_SECRET_RE = re.compile(
+    r"""(?i)(\b(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret)\s*[:=]\s*)(['"])([^'"]{4,})\2"""
+)
+KNOWN_SECRET_PATTERNS = (
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bxox[bpars]-[A-Za-z0-9-]{10,}\b"),
+)
+QUOTED_LITERAL_RE = re.compile(r"""(['"])([^'"\n]{20,})\1""")
+SARIF_NOTIF_AT_LINE_RE = re.compile(r"(?i)\bat\s+line\s+([^\s:]+):\d+")
+SARIF_NOTIF_ON_FILE_RE = re.compile(r"(?i)\b(?:on|in|for)\s+(?:file\s+)?([^\s:'\"`]+(?:/[^\s:'\"`]+|\.[A-Za-z0-9]{1,10}))(?::\d+)?")
 MAX_SNIPPET_CHARS = 400
 MAX_MESSAGE_CHARS = 350
+
+
+def _shannon_entropy(value: str) -> float:
+    if not value:
+        return 0.0
+    counts = Counter(value)
+    length = len(value)
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+def redact_snippet(text: str) -> str:
+    """Redact literal secrets, known token prefixes, PEM keys, and high-entropy quoted strings."""
+    if not text:
+        return text
+    redacted = text
+    for pat in KNOWN_SECRET_PATTERNS:
+        redacted = pat.sub("[REDACTED]", redacted)
+    redacted = LITERAL_ASSIGN_SECRET_RE.sub(r"\1\2[REDACTED]\2", redacted)
+
+    def _redact_high_entropy(match: re.Match[str]) -> str:
+        quote, inner = match.group(1), match.group(2)
+        if "[REDACTED]" in inner or inner.startswith(("http://", "https://", "/")) or " " in inner:
+            return match.group(0)
+        if _shannon_entropy(inner) > 4.0:
+            return f"{quote}[REDACTED]{quote}"
+        return match.group(0)
+
+    return QUOTED_LITERAL_RE.sub(_redact_high_entropy, redacted)
 
 
 def _clean_path(uri: str, src_dir: Path | None = None) -> str:
@@ -77,11 +122,12 @@ def _normalize_severity(
     return "INFO"
 
 
-def _infer_category(scanner: str, rule_id: str, rule_props: dict[str, Any]) -> str:
+def _infer_category(scanner: str, rule_id: str, rule_props: dict[str, Any], cwes: list[str] | None = None) -> str:
     if scanner == "gitleaks":
         return "secret"
+    cwe_set = set(cwes or [])
     if scanner == "opengrep":
-        if "secret" in rule_id.lower():
+        if SECRET_RULE_ID_RE.search(rule_id) or bool(cwe_set & SECRET_CWES):
             return "secret"
         return "sast"
     if scanner == "trivy":
@@ -93,7 +139,7 @@ def _infer_category(scanner: str, rule_id: str, rule_props: dict[str, Any]) -> s
             return "sca"
         if "misconfiguration" in tags or rid.startswith(("AVD-", "DS", "KSV", "KCV", "TF", "AZU", "AWS", "GCP")):
             return "iac"
-        if "secret" in tags:
+        if "secret" in tags or bool(cwe_set & SECRET_CWES):
             return "secret"
         return "sca"
     return "other"
@@ -118,7 +164,7 @@ def _read_code_context(src_dir: Path | None, rel_path: str, start_line: int | No
     try:
         src_root = src_dir.resolve()
         candidate = (src_root / rel_path).resolve()
-        if not str(candidate).startswith(str(src_root)):
+        if not candidate.is_relative_to(src_root):
             return ""
         if not candidate.is_file() or candidate.stat().st_size > 2_000_000:
             return ""
@@ -138,20 +184,56 @@ def _truncate(text: str, limit: int) -> str:
     return clean[: limit - 1] + "…"
 
 
-def parse_sarif_file(
+def extract_sarif_files_in_error(data: dict[str, Any], src_dir: Path | None = None) -> list[str]:
+    """Extract target file paths reported in SARIF invocations[].toolExecutionNotifications[]."""
+    files: set[str] = set()
+    for run in data.get("runs", []) or []:
+        for inv in run.get("invocations", []) or []:
+            notifs = inv.get("toolExecutionNotifications") or []
+            for notif in notifs:
+                if not isinstance(notif, dict):
+                    continue
+                found_from_loc = False
+                for loc in notif.get("locations") or []:
+                    phys = (loc or {}).get("physicalLocation") or {}
+                    uri = (phys.get("artifactLocation") or {}).get("uri")
+                    if uri:
+                        cleaned = _clean_path(str(uri), src_dir)
+                        if cleaned and cleaned != "N/A":
+                            files.add(cleaned)
+                            found_from_loc = True
+                if found_from_loc:
+                    continue
+                msg_text = str((notif.get("message") or {}).get("text") or "")
+                if not msg_text:
+                    continue
+                first_line = msg_text.splitlines()[0]
+                m = SARIF_NOTIF_AT_LINE_RE.search(first_line)
+                if not m:
+                    m = SARIF_NOTIF_ON_FILE_RE.search(first_line)
+                if m:
+                    raw_path = m.group(1).rstrip(":.,;)")
+                    cleaned = _clean_path(raw_path, src_dir)
+                    if cleaned and cleaned != "N/A":
+                        files.add(cleaned)
+    return sorted(files)
+
+
+def _parse_sarif_detailed(
     sarif_path: Path,
     scanner: str,
     src_dir: Path | None = None,
-) -> tuple[list[dict[str, Any]], int, str]:
-    """Parse a SARIF 2.1.0 file and return (findings, suppressed_count, status)."""
+) -> tuple[list[dict[str, Any]], int, str, list[str]]:
+    """Parse a SARIF 2.1.0 file and return (findings, suppressed_count, status, files_in_error)."""
     if not sarif_path.is_file():
-        return [], 0, "missing"
+        return [], 0, "missing", []
 
     try:
         data = json.loads(sarif_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return [], 0, "error"
+        return [], 0, "error", []
 
+    files_in_error = extract_sarif_files_in_error(data, src_dir=src_dir)
     findings: list[dict[str, Any]] = []
     suppressed_count = 0
 
@@ -178,7 +260,8 @@ def parse_sarif_file(
 
             level = result.get("level") or (rule_meta.get("defaultConfiguration") or {}).get("level")
             severity = _normalize_severity(scanner, level, result_props, rule_props)
-            category = _infer_category(scanner, rule_id, rule_props)
+            cwes = _extract_cwes(rule_props, result_props)
+            category = _infer_category(scanner, rule_id, rule_props, cwes=cwes)
 
             locations = result.get("locations") or []
             phys = (locations[0].get("physicalLocation") or {}) if locations else {}
@@ -192,7 +275,7 @@ def parse_sarif_file(
             message = msg_obj.get("text") or (rule_meta.get("shortDescription") or {}).get("text") or rule_id
             message = _truncate(str(message), MAX_MESSAGE_CHARS)
 
-            # Never read source lines from disk for secrets (prevent raw secret leakage to LLM)
+            # Never read source lines from disk for secrets; redact all other snippets defensively (P0-5)
             if category == "secret":
                 snippet = "[REDACTED - secret value intentionally omitted]"
             else:
@@ -201,8 +284,8 @@ def parse_sarif_file(
                     snippet = sarif_snippet.strip()[:MAX_SNIPPET_CHARS]
                 else:
                     snippet = _read_code_context(src_dir, file_path, start_line)
+                snippet = redact_snippet(snippet)
 
-            cwes = _extract_cwes(rule_props, result_props)
             help_uri = rule_meta.get("helpUri") or ""
 
             findings.append(
@@ -221,7 +304,18 @@ def parse_sarif_file(
                 }
             )
 
-    return findings, suppressed_count, "ok"
+    status = "partial" if files_in_error else "ok"
+    return findings, suppressed_count, status, files_in_error
+
+
+def parse_sarif_file(
+    sarif_path: Path,
+    scanner: str,
+    src_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], int, str]:
+    """Parse a SARIF 2.1.0 file and return (findings, suppressed_count, status)."""
+    findings, suppressed_count, status, _ = _parse_sarif_detailed(sarif_path, scanner, src_dir=src_dir)
+    return findings, suppressed_count, status
 
 
 def parse_zap_json_file(zap_path: Path, scanner: str) -> tuple[list[dict[str, Any]], str]:
@@ -341,12 +435,53 @@ def parse_cyclonedx_sbom(sbom_path: Path) -> dict[str, Any]:
     }
 
 
+def _resolve_scanner_status(
+    scanner_name: str,
+    parse_status: str,
+    manifest_entry: dict[str, Any] | None,
+    files_in_error: list[str],
+) -> str:
+    """Combine scan-manifest.json execution status with SARIF parse outcome (P0-2)."""
+    if manifest_entry:
+        m_status = str(manifest_entry.get("status") or "").lower()
+        m_exit = manifest_entry.get("exit_code")
+        if m_status == "skipped":
+            return "skipped"
+        if m_status == "error":
+            return "error"
+        if isinstance(m_exit, int):
+            if scanner_name.startswith("zap-"):
+                if m_exit >= 3 or m_exit < 0:
+                    return "error"
+            elif m_exit != 0:
+                return "error"
+    if parse_status in ("missing", "error"):
+        return parse_status
+    if files_in_error:
+        return "partial"
+    return "ok"
+
+
 def build_compact_report(
     out_dir: Path,
     project_name: str,
     src_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Combine all SARIF files and CycloneDX SBOM in out_dir into a compact structured dict."""
+    """Combine all SARIF files, scan-manifest.json and CycloneDX SBOM in out_dir into a compact structured dict."""
+    manifest_path = out_dir / "scan-manifest.json"
+    manifest: dict[str, Any] | None = None
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, json.JSONDecodeError):
+            manifest = None
+
+    manifest_scanners = manifest.get("scanners", {}) if isinstance(manifest, dict) else {}
+    if not isinstance(manifest_scanners, dict):
+        manifest_scanners = {}
+
     scanners = [
         ("gitleaks", out_dir / "gitleaks.sarif"),
         ("trivy", out_dir / "trivy.sarif"),
@@ -355,23 +490,50 @@ def build_compact_report(
 
     all_findings: list[dict[str, Any]] = []
     scanner_status: dict[str, str] = {}
+    files_in_error_map: dict[str, list[str]] = {}
     suppressed_total = 0
 
     for scanner_name, sarif_file in scanners:
-        parsed, suppressed, status = parse_sarif_file(sarif_file, scanner_name, src_dir=src_dir)
-        all_findings.extend(parsed)
-        suppressed_total += suppressed
-        scanner_status[scanner_name] = status
+        m_entry = manifest_scanners.get(scanner_name) if isinstance(manifest_scanners.get(scanner_name), dict) else None
+        if m_entry and str(m_entry.get("status") or "").lower() == "skipped":
+            scanner_status[scanner_name] = "skipped"
+            continue
+        parsed, suppressed, parse_status, files_in_error = _parse_sarif_detailed(
+            sarif_file, scanner_name, src_dir=src_dir
+        )
+        final_status = _resolve_scanner_status(scanner_name, parse_status, m_entry, files_in_error)
+        scanner_status[scanner_name] = final_status
+        if files_in_error:
+            files_in_error_map[scanner_name] = files_in_error
+        # Do not ingest potentially partial/stale findings if the scanner itself errored
+        if final_status != "error":
+            all_findings.extend(parsed)
+            suppressed_total += suppressed
+        if m_entry is not None:
+            m_entry["status"] = final_status
+            m_entry["files_in_error"] = files_in_error
 
     # Optional OWASP ZAP DAST JSON reports
     for zap_name, zap_file in (
         ("zap-baseline", out_dir / "zap-baseline.json"),
         ("zap-api", out_dir / "zap-api.json"),
     ):
-        if zap_file.is_file():
-            zap_findings, zap_status = parse_zap_json_file(zap_file, zap_name)
-            all_findings.extend(zap_findings)
-            scanner_status[zap_name] = zap_status
+        m_entry = manifest_scanners.get(zap_name) if isinstance(manifest_scanners.get(zap_name), dict) else None
+        if zap_file.is_file() or m_entry is not None:
+            zap_findings, zap_parse_status = parse_zap_json_file(zap_file, zap_name)
+            final_zap_status = _resolve_scanner_status(zap_name, zap_parse_status, m_entry, [])
+            scanner_status[zap_name] = final_zap_status
+            if final_zap_status != "error":
+                all_findings.extend(zap_findings)
+            if m_entry is not None:
+                m_entry["status"] = final_zap_status
+
+    # Persist enriched scan-manifest.json (with files_in_error & reconciled statuses)
+    if manifest is not None:
+        try:
+            manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError:
+            pass
 
     # Deduplicate on (scanner, rule_id, file, line)
     seen: set[tuple[str, str, str, int | None]] = set()
@@ -402,8 +564,8 @@ def build_compact_report(
 
     sbom_summary = parse_cyclonedx_sbom(out_dir / "sbom.cdx.json")
 
-    return {
-        "schema_version": "1.0",
+    report: dict[str, Any] = {
+        "schema_version": "1.1",
         "project": project_name,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": {
@@ -413,10 +575,14 @@ def build_compact_report(
             "by_category": dict(by_category),
             "by_scanner": dict(by_scanner),
             "scanner_status": scanner_status,
+            "files_in_error": files_in_error_map,
         },
         "sbom": sbom_summary,
         "findings": deduped,
     }
+    if manifest is not None:
+        report["manifest"] = manifest
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:

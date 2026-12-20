@@ -1,14 +1,18 @@
 # syntax=docker/dockerfile:1
 
-FROM ghcr.io/aquasecurity/trivy:latest AS trivy
-FROM ghcr.io/gitleaks/gitleaks:latest AS gitleaks
+FROM ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 AS trivy
+FROM ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f AS gitleaks
 
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 
 ARG TARGETARCH
-ARG OPENGREP_VERSION=latest
-ARG OPENGREP_RULES_REF=main
-ARG PRELOAD_TRIVY_DB=true
+ARG TRIVY_IMAGE_REF="ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+ARG GITLEAKS_IMAGE_REF="ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+ARG OPENGREP_VERSION="v2.2.0"
+ARG OPENGREP_SHA256_X86="c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"
+ARG OPENGREP_SHA256_AARCH64="135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca"
+ARG OPENGREP_RULES_REF="f1d2b562b414783763fd02a6ed2736eaed622efa"
+ARG PRELOAD_TRIVY_DB="true"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -25,34 +29,43 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && git config --system --add safe.directory '*'
 
-# Copy verified Trivy and Gitleaks binaries from official images
+# Copy pinned Trivy and Gitleaks binaries from digest-verified official images
 COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
 COPY --from=gitleaks /usr/bin/gitleaks /usr/local/bin/gitleaks
 
-# Install official Opengrep prebuilt Linux binary (v2.x opengrep_linux_* with v1.x manylinux fallback)
+# Install pinned Opengrep Linux binary with strict SHA-256 verification (P0-6)
 RUN set -eux; \
     if [ "${TARGETARCH}" = "arm64" ]; then \
         ARCH_SUFFIX="aarch64"; \
+        EXPECTED_SHA256="${OPENGREP_SHA256_AARCH64}"; \
     else \
         ARCH_SUFFIX="x86"; \
+        EXPECTED_SHA256="${OPENGREP_SHA256_X86}"; \
     fi; \
-    if [ "${OPENGREP_VERSION}" = "latest" ]; then \
-        BASE_URL="https://github.com/opengrep/opengrep/releases/latest/download"; \
-    else \
-        BASE_URL="https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}"; \
-    fi; \
-    curl -fsSL -o /usr/local/bin/opengrep "${BASE_URL}/opengrep_linux_${ARCH_SUFFIX}" \
-        || curl -fsSL -o /usr/local/bin/opengrep "${BASE_URL}/opengrep_manylinux_${ARCH_SUFFIX}"; \
+    BASE_URL="https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}"; \
+    curl -fsSL -o /usr/local/bin/opengrep "${BASE_URL}/opengrep_linux_${ARCH_SUFFIX}"; \
+    printf '%s  /usr/local/bin/opengrep\n' "${EXPECTED_SHA256}" | sha256sum -c -; \
     chmod +x /usr/local/bin/opengrep; \
+    mkdir -p /opt/sec-audit; \
+    { \
+        printf "TRIVY_IMAGE_REF='%s'\n" "${TRIVY_IMAGE_REF}"; \
+        printf "GITLEAKS_IMAGE_REF='%s'\n" "${GITLEAKS_IMAGE_REF}"; \
+        printf "OPENGREP_VERSION='%s'\n" "${OPENGREP_VERSION}"; \
+        printf "OPENGREP_BINARY_SHA256='%s'\n" "${EXPECTED_SHA256}"; \
+        printf "OPENGREP_RULES_REF='%s'\n" "${OPENGREP_RULES_REF}"; \
+    } > /opt/sec-audit/versions.env; \
     opengrep --version; \
     trivy --version; \
     gitleaks version
 
-# Clone opengrep-rules and keep only security YAML rules (high signal, no test/meta files)
+# Fetch opengrep-rules pinned to an exact commit SHA and keep only security YAML rules
 RUN <<'EOF'
 set -eux
-git clone --depth 1 --branch "${OPENGREP_RULES_REF}" \
-    https://github.com/opengrep/opengrep-rules.git /tmp/opengrep-rules-raw
+mkdir -p /tmp/opengrep-rules-raw
+git -C /tmp/opengrep-rules-raw init
+git -C /tmp/opengrep-rules-raw remote add origin https://github.com/opengrep/opengrep-rules.git
+git -C /tmp/opengrep-rules-raw fetch --depth 1 origin "${OPENGREP_RULES_REF}"
+git -C /tmp/opengrep-rules-raw checkout --detach FETCH_HEAD
 python3 - <<'PY'
 import pathlib, shutil
 

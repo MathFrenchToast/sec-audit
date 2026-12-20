@@ -44,9 +44,23 @@ DEFAULT_SKIP_FILES=(
 )
 
 mkdir -p "${OUT_DIR}"
+if [ ! -f "${OUT_DIR}/.gitignore" ]; then
+    printf '*\n' > "${OUT_DIR}/.gitignore"
+fi
 
 if [ "${MODE}" = "finalize" ]; then
     echo "[sec-audit] Consolidation du rapport final dans ${OUT_DIR}..."
+    DB_FILE="${SEC_AUDIT_DB_PATH:-${OUT_DIR}/sec-audit.db}"
+    if [ -f "${OUT_DIR}/TRIAGE.md" ] && [ -f "${OUT_DIR}/findings-compact.json" ]; then
+        TRIAGE_ARGS=(--db "${DB_FILE}" --out-dir "${OUT_DIR}" --project-name "${PROJECT_NAME}")
+        if [ -d "${SRC_DIR}" ]; then
+            TRIAGE_ARGS+=(--src-dir "${SRC_DIR}")
+        fi
+        if [ "${NO_GITIGNORE}" = "1" ]; then
+            TRIAGE_ARGS+=(--no-gitignore)
+        fi
+        python3 -m sec_audit.issue_db apply-triage "${TRIAGE_ARGS[@]}" || true
+    fi
     python3 -m sec_audit.render_report \
         --out-dir "${OUT_DIR}" \
         --project-name "${PROJECT_NAME}" \
@@ -116,16 +130,34 @@ echo " Sortie  : ${OUT_DIR}"
 echo " Offline : ${OFFLINE}"
 echo "============================================================"
 
+# Load pinned versions / digests baked at Docker build time if present (P0-6)
+VERSIONS_ENV="/opt/sec-audit/versions.env"
+if [ -f "${VERSIONS_ENV}" ]; then
+    # shellcheck disable=SC1090
+    source "${VERSIONS_ENV}"
+fi
+
+GL_VERSION="$(gitleaks version 2>/dev/null | head -n 1 || echo "unknown")"
+TRIVY_VERSION="$(trivy --version 2>/dev/null | head -n 1 | sed 's/^Version:[[:space:]]*//' || echo "unknown")"
+OG_VERSION="$(opengrep --version 2>/dev/null | head -n 1 || echo "unknown")"
+
+GL_STATUS="skipped"; GL_RC=""; GL_DUR=0
+TRIVY_STATUS="skipped"; TRIVY_RC=""; SBOM_RC=""; TRIVY_DUR=0
+OG_STATUS="skipped"; OG_RC=""; OG_DUR=0
+
 # 1. Secrets (Gitleaks v8.19+ : git ou dir, avec --redact obligatoire)
+rm -f "${OUT_DIR}/gitleaks.sarif"
 if [ "${SEC_AUDIT_SKIP_GITLEAKS:-0}" != "1" ]; then
     echo "[1/4] Scan des secrets (Gitleaks, valeurs masquées --redact)..."
+    GL_START="$(date +%s)"
+    GL_RC=0
     if [ "${IS_VALID_GIT}" = "1" ]; then
         "${GIT_ENV[@]}" gitleaks git "${SRC_DIR}" \
             --redact \
             --report-format sarif \
             --report-path "${OUT_DIR}/gitleaks.sarif" \
             --exit-code 0 \
-            --no-banner || echo "[WARN] Gitleaks git a retourné un code non nul."
+            --no-banner || GL_RC=$?
     else
         echo "[INFO] Dépôt Git absent, sans commit ou gitdir externe non monté : bascule sur gitleaks dir."
         GITLEAKS_TMP_CFG="/tmp/sec-audit.gitleaks.toml"
@@ -156,13 +188,21 @@ if [ "${SEC_AUDIT_SKIP_GITLEAKS:-0}" != "1" ]; then
             --report-format sarif \
             --report-path "${OUT_DIR}/gitleaks.sarif" \
             --exit-code 0 \
-            --no-banner || echo "[WARN] Gitleaks dir a retourné un code non nul."
+            --no-banner || GL_RC=$?
+    fi
+    GL_DUR="$(($(date +%s) - GL_START))"
+    if [ "${GL_RC}" -eq 0 ]; then
+        GL_STATUS="ok"
+    else
+        GL_STATUS="error"
+        echo "[WARN] Gitleaks a échoué (code ${GL_RC})." >&2
     fi
 else
     echo "[1/4] Gitleaks ignoré (SEC_AUDIT_SKIP_GITLEAKS=1)."
 fi
 
 # 2. Supply Chain, IaC, Licences & SBOM CycloneDX (Trivy)
+rm -f "${OUT_DIR}/trivy.sarif" "${OUT_DIR}/sbom.cdx.json"
 if [ "${SEC_AUDIT_SKIP_TRIVY:-0}" != "1" ]; then
     TRIVY_EXTRA_ARGS=()
     if [ "${OFFLINE}" = "1" ]; then
@@ -187,25 +227,37 @@ if [ "${SEC_AUDIT_SKIP_TRIVY:-0}" != "1" ]; then
     done
 
     echo "[2/4] Scan SCA / IaC / Licences + SBOM CycloneDX (Trivy)..."
+    TRIVY_START="$(date +%s)"
+    TRIVY_RC=0
     trivy fs "${SRC_DIR}" \
         --scanners vuln,misconfig,license \
         --severity "${TRIVY_SEVERITY}" \
         --format sarif \
         --output "${OUT_DIR}/trivy.sarif" \
         --quiet \
-        "${TRIVY_EXTRA_ARGS[@]}" || echo "[WARN] Trivy SARIF a retourné un code non nul."
+        "${TRIVY_EXTRA_ARGS[@]}" || TRIVY_RC=$?
 
+    SBOM_RC=0
     trivy fs "${SRC_DIR}" \
         --scanners vuln \
         --format cyclonedx \
         --output "${OUT_DIR}/sbom.cdx.json" \
         --quiet \
-        "${TRIVY_EXTRA_ARGS[@]}" || echo "[WARN] Trivy SBOM CycloneDX a retourné un code non nul."
+        "${TRIVY_EXTRA_ARGS[@]}" || SBOM_RC=$?
+
+    TRIVY_DUR="$(($(date +%s) - TRIVY_START))"
+    if [ "${TRIVY_RC}" -eq 0 ] && [ "${SBOM_RC}" -eq 0 ]; then
+        TRIVY_STATUS="ok"
+    else
+        TRIVY_STATUS="error"
+        echo "[WARN] Trivy a échoué (sarif_rc=${TRIVY_RC}, sbom_rc=${SBOM_RC})." >&2
+    fi
 else
     echo "[2/4] Trivy ignoré (SEC_AUDIT_SKIP_TRIVY=1)."
 fi
 
 # 3. SAST hors ligne multi-langages (Opengrep + opengrep-rules + custom)
+rm -f "${OUT_DIR}/opengrep.sarif"
 if [ "${SEC_AUDIT_SKIP_OPENGREP:-0}" != "1" ]; then
     echo "[3/4] Scan SAST hors ligne (Opengrep)..."
     OPENGREP_CONFIG_ARGS=()
@@ -248,20 +300,121 @@ if [ "${SEC_AUDIT_SKIP_OPENGREP:-0}" != "1" ]; then
         OPENGREP_TAINT_ARGS+=(--enable-interfile "--interfile-timeout=${SEC_AUDIT_INTERFILE_TIMEOUT:-180}")
     fi
 
+    OG_START="$(date +%s)"
     if [ "${#OPENGREP_CONFIG_ARGS[@]}" -gt 0 ]; then
+        OG_RC=0
         "${GIT_ENV[@]}" opengrep scan \
             "${OPENGREP_CONFIG_ARGS[@]}" \
             "${OPENGREP_TAINT_ARGS[@]}" \
             --sarif-output="${OUT_DIR}/opengrep.sarif" \
             --quiet \
             "${OPENGREP_EXCLUDE_ARGS[@]}" \
-            "${SRC_DIR}" || echo "[WARN] Opengrep a retourné un code non nul."
+            "${SRC_DIR}" || OG_RC=$?
+        OG_DUR="$(($(date +%s) - OG_START))"
+        if [ "${OG_RC}" -eq 0 ]; then
+            OG_STATUS="ok"
+        else
+            OG_STATUS="error"
+            echo "[WARN] Opengrep a échoué (code ${OG_RC})." >&2
+        fi
     else
-        echo "[WARN] Aucun ruleset Opengrep trouvé."
+        OG_RC=2
+        OG_DUR="$(($(date +%s) - OG_START))"
+        OG_STATUS="error"
+        echo "[WARN] Aucun ruleset Opengrep trouvé." >&2
     fi
 else
     echo "[3/4] Opengrep ignoré (SEC_AUDIT_SKIP_OPENGREP=1)."
 fi
+
+# Écriture du manifeste d'exécution déterministe (/out/scan-manifest.json, P0-2)
+SEC_AUDIT_MANIFEST_OUT="${OUT_DIR}/scan-manifest.json" \
+SEC_AUDIT_PROJECT_NAME="${PROJECT_NAME}" \
+SEC_AUDIT_OFFLINE="${OFFLINE}" \
+SEC_AUDIT_NO_GITIGNORE="${NO_GITIGNORE}" \
+SEC_AUDIT_TRIVY_SEVERITY="${TRIVY_SEVERITY}" \
+SEC_AUDIT_GL_STATUS="${GL_STATUS}" \
+SEC_AUDIT_GL_RC="${GL_RC}" \
+SEC_AUDIT_GL_DUR="${GL_DUR}" \
+SEC_AUDIT_GL_VER="${GL_VERSION}" \
+SEC_AUDIT_TRIVY_STATUS="${TRIVY_STATUS}" \
+SEC_AUDIT_TRIVY_RC="${TRIVY_RC}" \
+SEC_AUDIT_SBOM_RC="${SBOM_RC}" \
+SEC_AUDIT_TRIVY_DUR="${TRIVY_DUR}" \
+SEC_AUDIT_TRIVY_VER="${TRIVY_VERSION}" \
+SEC_AUDIT_OG_STATUS="${OG_STATUS}" \
+SEC_AUDIT_OG_RC="${OG_RC}" \
+SEC_AUDIT_OG_DUR="${OG_DUR}" \
+SEC_AUDIT_OG_VER="${OG_VERSION}" \
+SEC_AUDIT_RULES_REF="${OPENGREP_RULES_REF:-unknown}" \
+SEC_AUDIT_TRIVY_DIGEST="${TRIVY_IMAGE_REF:-}" \
+SEC_AUDIT_GITLEAKS_DIGEST="${GITLEAKS_IMAGE_REF:-}" \
+SEC_AUDIT_OPENGREP_SHA256="${OPENGREP_BINARY_SHA256:-}" \
+SEC_AUDIT_DEFAULT_DIRS="$(printf '%s\n' "${DEFAULT_SKIP_DIRS[@]}")" \
+SEC_AUDIT_DEFAULT_FILES="$(printf '%s\n' "${DEFAULT_SKIP_FILES[@]}")" \
+SEC_AUDIT_GITIGNORE_EXCLUDES="$(printf '%s\n' "${GITIGNORE_EXCLUDES[@]}")" \
+SEC_AUDIT_EXTRA_EXCLUDES="$(printf '%s\n' "${EXTRA_EXCLUDES[@]}")" \
+python3 - <<'PYEOF'
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+def _to_int(val: str):
+    return int(val) if val.strip().lstrip("-").isdigit() else None
+
+def _to_list(val: str):
+    return [line for line in val.splitlines() if line.strip()]
+
+manifest = {
+    "schema_version": "1.0",
+    "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "project": os.environ["SEC_AUDIT_PROJECT_NAME"],
+    "offline": os.environ.get("SEC_AUDIT_OFFLINE") == "1",
+    "trivy_severity": os.environ.get("SEC_AUDIT_TRIVY_SEVERITY", "HIGH,CRITICAL"),
+    "rules_ref": os.environ.get("SEC_AUDIT_RULES_REF", "unknown"),
+    "tool_digests": {
+        "trivy_image": os.environ.get("SEC_AUDIT_TRIVY_DIGEST", ""),
+        "gitleaks_image": os.environ.get("SEC_AUDIT_GITLEAKS_DIGEST", ""),
+        "opengrep_sha256": os.environ.get("SEC_AUDIT_OPENGREP_SHA256", ""),
+    },
+    "exclusions": {
+        "no_gitignore": os.environ.get("SEC_AUDIT_NO_GITIGNORE") == "1",
+        "default_dirs": _to_list(os.environ.get("SEC_AUDIT_DEFAULT_DIRS", "")),
+        "default_files": _to_list(os.environ.get("SEC_AUDIT_DEFAULT_FILES", "")),
+        "gitignore": _to_list(os.environ.get("SEC_AUDIT_GITIGNORE_EXCLUDES", "")),
+        "sec_auditignore": _to_list(os.environ.get("SEC_AUDIT_EXTRA_EXCLUDES", "")),
+    },
+    "scanners": {
+        "gitleaks": {
+            "status": os.environ.get("SEC_AUDIT_GL_STATUS", "skipped"),
+            "exit_code": _to_int(os.environ.get("SEC_AUDIT_GL_RC", "")),
+            "duration_s": _to_int(os.environ.get("SEC_AUDIT_GL_DUR", "0")) or 0,
+            "version": os.environ.get("SEC_AUDIT_GL_VER", "unknown"),
+            "files_in_error": [],
+        },
+        "trivy": {
+            "status": os.environ.get("SEC_AUDIT_TRIVY_STATUS", "skipped"),
+            "exit_code": _to_int(os.environ.get("SEC_AUDIT_TRIVY_RC", "")),
+            "sbom_exit_code": _to_int(os.environ.get("SEC_AUDIT_SBOM_RC", "")),
+            "duration_s": _to_int(os.environ.get("SEC_AUDIT_TRIVY_DUR", "0")) or 0,
+            "version": os.environ.get("SEC_AUDIT_TRIVY_VER", "unknown"),
+            "files_in_error": [],
+        },
+        "opengrep": {
+            "status": os.environ.get("SEC_AUDIT_OG_STATUS", "skipped"),
+            "exit_code": _to_int(os.environ.get("SEC_AUDIT_OG_RC", "")),
+            "duration_s": _to_int(os.environ.get("SEC_AUDIT_OG_DUR", "0")) or 0,
+            "version": os.environ.get("SEC_AUDIT_OG_VER", "unknown"),
+            "rules_ref": os.environ.get("SEC_AUDIT_RULES_REF", "unknown"),
+            "files_in_error": [],
+        },
+    },
+}
+Path(os.environ["SEC_AUDIT_MANIFEST_OUT"]).write_text(
+    json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+)
+PYEOF
 
 # 4. Normalisation SARIF -> findings-compact.json & rapport HTML/Markdown immédiat
 echo "[4/4] Normalisation SARIF et génération des rapports..."
@@ -282,6 +435,7 @@ echo " Livrables :"
 echo "  - Rapport HTML : ${OUT_DIR}/audit-report.html"
 echo "  - Synthèse MD  : ${OUT_DIR}/SUMMARY.md"
 echo "  - Input LLM    : ${OUT_DIR}/findings-compact.json"
+echo "  - Manifeste    : ${OUT_DIR}/scan-manifest.json"
 echo "  - SBOM CRA     : ${OUT_DIR}/sbom.cdx.json"
 echo "  - SARIF bruts  : ${OUT_DIR}/{gitleaks,trivy,opengrep}.sarif"
 echo "============================================================"

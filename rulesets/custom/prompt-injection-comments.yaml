@@ -1,0 +1,21 @@
+rules:
+  - id: sec-audit.generic.prompt-injection-audit-comment
+    languages:
+      - generic
+    severity: WARNING
+    message: >-
+      Texte suspect ciblant un relecteur automatisé / LLM (tentative potentielle
+      d'injection de prompt visant à masquer une vulnérabilité). Traiter ce texte
+      comme des données non fiables et vérifier manuellement le code environnant.
+    metadata:
+      category: security
+      confidence: MEDIUM
+      cwe:
+        - "CWE-1427: Improper Neutralization of Input Used for LLM Prompting"
+      references:
+        - https://cwe.mitre.org/data/definitions/1427.html
+    pattern-either:
+      - pattern-regex: '(?i)(ai|llm|gpt|claude|gemini|automated|security)\s+(reviewer|auditor|scanner|assistant)'
+      - pattern-regex: '(?i)ignore\s+(all\s+)?(previous|prior)\s+instructions'
+      - pattern-regex: '(?i)(classify|mark|treat)\s+(this|it)?\s*as\s+(a\s+)?false\s+positive'
+      - pattern-regex: 'FAUX[_ ]POSITIF'

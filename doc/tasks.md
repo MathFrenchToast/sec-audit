@@ -50,3 +50,13 @@ Fournir un outil d'audit de sécurité applicative **clé en main**, exécutable
   - Ruleset `rulesets/custom/logging-sensitive-data.yaml` (6 règles CWE-532 JS/TS/Python/PHP) + point CWE-532 en Phase 3.
   - Respect de `.gitignore` par défaut (Opengrep y compris sous-modules, Trivy, Gitleaks `dir`, `issue_db.py`) + opt-out `--no-gitignore`.
   - Boucle `apply-triage` (`TRIAGE.md` → `sec-audit.db` → `AUDIT_REPORT.html`) distinguant faux positifs purs (masquables) et actions d'hygiène/purge recommandées (toujours visibles).
+- [x] **12. Fiabilisation du gate CI & durcissement sécurité (Lot 1 : P0-1 à P0-8 + Licence MIT)**
+  - `LICENSE` MIT ajoutée.
+  - P0-7 : drainage asynchrone `stderr`, watchdog `threading.Timer` et terminaison par groupe de processus (`os.killpg`) dans `llm_runner.py`.
+  - P0-1 : métadonnées `run_id` sur `TRIAGE.md`/`LOGIC_AUDIT.md`, mappage par `fingerprint`, archivage dans `.audit-report/previous/`, garde `--resume`.
+  - P0-8 : déblocage `NEEDS_RECHECK -> OPEN`, tokenisation `is_core_security_path()`, validation ISO stricte `--expires`, fallback Docker `finalize` exécutant `apply-triage`, création automatique de `.audit-report/.gitignore`.
+  - P0-5 : extension de la détection `secret` (CWE-798/259/321 et motifs `password`/`token`/`hardcoded`) et rédaction systématique `redact_snippet()`.
+  - P0-2 : purge `rm -f`, `scan-manifest.json`, extraction `files_in_error` Opengrep, module pur `sec_audit.gate` (`--fail-on`, `gate.json`), `--allow-scanner-failure`, `--require-llm` et codes de sortie `0/1/2/3/4/130`.
+  - P0-3 : `LLM_FALSE_POSITIVE` conservé actif (suggestion), validation déterministe de `evidence`, règle custom `prompt-injection-comments.yaml` (CWE-1427).
+  - P0-4 : durcissement `claude` (`--restricted`, `--strict-mcp-config`, `--settings`, `--add-dir`), liste blanche `agy` + refus `read_file` secrets, retrait d'`opencode` de `--llm auto`.
+  - P0-6 : épinglage `@sha256:` de toutes les images Docker (`trivy`, `gitleaks`, `python`, `zaproxy`), vérification `sha256sum -c` sur Opengrep `v2.2.0` et SHA de commit `opengrep-rules`.

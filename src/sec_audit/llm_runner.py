@@ -14,27 +14,63 @@ and supports `--resume` (phase checkpointing + intra-phase conversation resume f
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from sec_audit.issue_db import extract_llm_output_meta
+
 PROVIDERS = ("agy", "claude", "opencode")
+AUTO_PROVIDERS = ("agy", "claude")  # P0-4: opencode is never auto-selected (no verified read-only sandbox)
 DURATION_RE = re.compile(r"^(\d+)(s|m|h)?$", re.IGNORECASE)
 USAGE_KEYS = ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens")
+
+AGY_ALLOWED_COMMANDS = (
+    "command(rg)",
+    "command(grep)",
+    "command(ls)",
+    "command(cat)",
+    "command(head)",
+    "command(tail)",
+    "command(wc)",
+    "command(git ls-files)",
+    "command(git log)",
+    "command(git show)",
+    "command(find)",
+)
 
 AGY_DENIED_RULES = (
     "write_file(*)",
     "read_url(*)",
     "execute_url(*)",
     "download_url(*)",
+    # Deny direct reads of common secret / credential files (P0-4)
+    "read_file(.env)",
+    "read_file(.env.*)",
+    "read_file(**/.env)",
+    "read_file(**/.env.*)",
+    "read_file(**/*.pem)",
+    "read_file(**/*.key)",
+    "read_file(**/id_rsa*)",
+    "read_file(**/*.tfstate*)",
+    "read_file(**/.npmrc)",
+    "read_file(**/.pypirc)",
+    "read_file(**/.netrc)",
+    # Defense-in-depth command denies (on top of explicit allowlist)
+    "command(regex:.*\\b-delete\\b.*)",
+    "command(regex:.*\\b-exec\\b.*)",
     "command(rm)",
     "command(mv)",
     "command(cp)",
@@ -57,6 +93,34 @@ AGY_DENIED_RULES = (
     "command(mkfs)",
     "command(tee)",
     "command(truncate)",
+)
+
+CLAUDE_SECRET_DENY_RULES = (
+    "Read(./.env*)",
+    "Read(**/.env*)",
+    "Read(**/*.pem)",
+    "Read(**/*.key)",
+    "Read(**/id_rsa*)",
+    "Read(**/*.tfstate*)",
+    "Read(**/.npmrc)",
+    "Read(**/.pypirc)",
+    "Read(**/.netrc)",
+)
+
+OPENCODE_BEST_EFFORT_CONFIG = json.dumps(
+    {
+        "permission": {
+            "bash": {"*": "deny"},
+            "edit": "deny",
+            "webfetch": "deny",
+        },
+        "permissions": [
+            {"action": "shell", "resource": "*", "effect": "deny"},
+            {"action": "edit", "resource": "*", "effect": "deny"},
+            {"action": "webfetch", "resource": "*", "effect": "deny"},
+        ],
+    },
+    separators=(",", ":"),
 )
 
 RESUME_CONTINUATION_PROMPT = (
@@ -85,13 +149,13 @@ def parse_timeout_seconds(value: str) -> tuple[int, str]:
 
 
 def detect_provider() -> str:
-    """Return the first available LLM CLI binary among PROVIDERS."""
-    for candidate in PROVIDERS:
+    """Return the first available sandboxed LLM CLI binary among AUTO_PROVIDERS (never opencode)."""
+    for candidate in AUTO_PROVIDERS:
         if shutil.which(candidate):
             return candidate
     raise RuntimeError(
-        "Aucune CLI LLM détectée dans le PATH (recherché : agy, claude, opencode). "
-        "Installez-en une ou passez --llm-cmd."
+        "Aucune CLI LLM avec restriction lecture seule détectée dans le PATH (recherché : agy, claude). "
+        "Installez agy ou claude, ou spécifiez explicitement --llm opencode / --llm-cmd."
     )
 
 
@@ -212,9 +276,10 @@ def _build_delta_context(phase: str, out_dir: Path, full_audit: bool = False) ->
             f"- Nouvelles alertes (`NEW`) : {delta.get('new', 0)} | Réouvertes (`REOPENED`) : {delta.get('reopened', 0)} | "
             f"À revérifier suite à changement de fichier lié (`NEEDS_RECHECK`) : {delta.get('needs_recheck', 0)}\n"
             f"- Déjà ouvertes (`OPEN`) : {delta.get('open', 0)} | Clôturées (`FIXED`) : {delta.get('fixed', 0)} | "
-            f"Mémorisées (`FALSE_POSITIVE` / `ACCEPTED_RISK` inchangées) : {delta.get('suppressed_by_db', 0)}\n"
+            f"Mémorisées (décisions humaines `FALSE_POSITIVE` / `ACCEPTED_RISK` inchangées) : {delta.get('suppressed_by_db', 0)}\n"
             "- Priorise en premier les findings `NEW`, `REOPENED` et `NEEDS_RECHECK`. "
-            "Ne ré-analyse pas les findings déjà classés `FALSE_POSITIVE` ou `ACCEPTED_RISK` dont les fichiers liés n'ont pas changé (rappelle-les simplement en 1 ligne si pertinent).\n"
+            "Ne ré-analyse pas les findings ayant déjà une **décision humaine** (`HUMAN_OVERRIDE` : `FALSE_POSITIVE` ou `ACCEPTED_RISK`) dont les fichiers liés n'ont pas changé (rappelle-les simplement en 1 ligne si pertinent). "
+            "En revanche, les simples suggestions `LLM_FALSE_POSITIVE` restent actives tant qu'un humain ne les a pas confirmées.\n"
         )
 
     if phase == "logic" and not full_audit:
@@ -285,7 +350,7 @@ def build_agy_readonly_settings(target_repo: Path, out_dir: Path) -> str:
     allow_rules = [
         f"read_file({target_repo.resolve()})",
         f"read_file({out_dir.resolve()})",
-        "command(*)",
+        *AGY_ALLOWED_COMMANDS,
     ]
     payload = {
         "permissions": {
@@ -294,6 +359,34 @@ def build_agy_readonly_settings(target_repo: Path, out_dir: Path) -> str:
         }
     }
     return json.dumps(payload, separators=(",", ":"))
+
+
+def build_claude_readonly_settings() -> str:
+    """Build an ephemeral Claude Code --settings JSON payload denying secret file reads (P0-4)."""
+    payload = {
+        "permissions": {
+            "deny": list(CLAUDE_SECRET_DENY_RULES),
+        }
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def detect_claude_flags(binary: str = "claude") -> set[str]:
+    """Inspect `claude --help` to detect supported hardening flags (e.g. --restricted)."""
+    if not shutil.which(binary):
+        return set()
+    try:
+        res = subprocess.run(
+            [binary, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        help_text = (res.stdout or "") + "\n" + (res.stderr or "")
+        return set(re.findall(r"--[a-z][a-z0-9-]*", help_text))
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
 
 
 def parse_agy_json_output(raw_stdout: str) -> tuple[str, str | None, dict[str, Any]]:
@@ -415,6 +508,7 @@ def build_command(
         return cmd, None
 
     if provider == "claude":
+        claude_flags = detect_claude_flags("claude")
         cmd = [
             "claude",
             "-p",
@@ -424,6 +518,18 @@ def build_command(
             "--output-format",
             "json",
         ]
+        if "--restricted" in claude_flags:
+            cmd.extend(["--restricted", "--strict-mcp-config"])
+        else:
+            print(
+                "[WARN][llm] Flag '--restricted' indisponible dans cette version de claude ; "
+                "repli sur '--setting-sources user --strict-mcp-config'.",
+                file=sys.stderr,
+            )
+            cmd.extend(["--setting-sources", "user", "--strict-mcp-config"])
+        cmd.extend(["--settings", build_claude_readonly_settings()])
+        if not _is_within(out_dir, target_repo):
+            cmd.extend(["--add-dir", str(out_dir.resolve())])
         if resume_conversation_id:
             cmd.extend(["--resume", resume_conversation_id])
         if model:
@@ -431,6 +537,12 @@ def build_command(
         return cmd, None
 
     if provider == "opencode":
+        print(
+            "[WARN][llm] OpenCode (--llm opencode) ne garantit pas un mode lecture seule isolé "
+            "(des permissions de dépôt ou commandes locales peuvent être chargées). "
+            "Injection best-effort de OPENCODE_CONFIG_CONTENT ; privilégiez 'claude' ou 'agy' sur un dépôt non fiable.",
+            file=sys.stderr,
+        )
         cmd = ["opencode", "run"]
         if model:
             cmd.extend(["-m", model])
@@ -438,6 +550,35 @@ def build_command(
         return cmd, None
 
     raise ValueError(f"Provider LLM non supporté : {provider!r} (valeurs attendues : agy, claude, opencode, auto)")
+
+
+def _terminate_process_group(proc: subprocess.Popen[str], grace_seconds: float = 5.0) -> None:
+    """Terminate an entire process group (SIGTERM then SIGKILL after grace_seconds)."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace_seconds)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def invoke_llm_phase(
@@ -538,14 +679,37 @@ def invoke_llm_phase(
 
         if is_agy_stream:
             stdout_lines: list[str] = []
+            stderr_chunks: list[str] = []
+            timed_out = threading.Event()
+
             proc_p = subprocess.Popen(
                 cmd,
                 cwd=str(target_repo),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=True,
             )
             assert proc_p.stdout is not None
+            assert proc_p.stderr is not None
+
+            def _drain_stderr() -> None:
+                try:
+                    for chunk in iter(lambda: proc_p.stderr.read(8192), ""):
+                        stderr_chunks.append(chunk)
+                except (OSError, ValueError):
+                    pass
+
+            def _on_timeout() -> None:
+                timed_out.set()
+                _terminate_process_group(proc_p, grace_seconds=2.0)
+
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
+            timer = threading.Timer(timeout_sec, _on_timeout)
+            timer.daemon = True
+            timer.start()
+
             try:
                 for raw_line in proc_p.stdout:
                     stdout_lines.append(raw_line)
@@ -568,15 +732,12 @@ def invoke_llm_phase(
                                     f"[llm:{phase}] étape {su.get('step_index')} : {su.get('tool_name')}",
                                     flush=True,
                                 )
-                stderr_text = proc_p.stderr.read() if proc_p.stderr else ""
-                returncode = proc_p.wait(timeout=timeout_sec)
+                remaining = max(0.5, timeout_sec - (time.monotonic() - started_at))
+                returncode = proc_p.wait(timeout=remaining)
             except KeyboardInterrupt:
-                proc_p.terminate()
-                try:
-                    proc_p.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc_p.kill()
-                    proc_p.wait()
+                timer.cancel()
+                _terminate_process_group(proc_p, grace_seconds=5.0)
+                stderr_thread.join(timeout=2.0)
                 phase_record["status"] = "INTERRUPTED"
                 phase_record["conversation_id"] = active_conv_id
                 phase_record["steps_count"] = steps_count
@@ -584,8 +745,21 @@ def invoke_llm_phase(
                 save_phase_metrics(out_dir, phase, phase_record)
                 raise
             except subprocess.TimeoutExpired:
-                proc_p.kill()
-                proc_p.wait()
+                timed_out.set()
+                _terminate_process_group(proc_p, grace_seconds=2.0)
+                returncode = proc_p.poll() if proc_p.poll() is not None else -9
+            finally:
+                timer.cancel()
+                stderr_thread.join(timeout=2.0)
+                for stream in (proc_p.stdout, proc_p.stderr):
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except OSError:
+                        pass
+
+            stderr_text = "".join(stderr_chunks)
+            if timed_out.is_set():
                 phase_record["status"] = "INTERRUPTED"
                 phase_record["conversation_id"] = active_conv_id
                 phase_record["steps_count"] = steps_count
@@ -612,39 +786,48 @@ def invoke_llm_phase(
 
             content = response_text.strip()
         else:
+            child_env: dict[str, str] | None = None
+            if resolved_provider == "opencode":
+                child_env = dict(os.environ)
+                child_env.setdefault("OPENCODE_CONFIG_CONTENT", OPENCODE_BEST_EFFORT_CONFIG)
+            proc_ns = subprocess.Popen(
+                cmd,
+                cwd=str(target_repo),
+                env=child_env,
+                stdin=subprocess.PIPE if stdin_data is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
             try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(target_repo),
-                    input=stdin_data,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    check=False,
-                )
+                proc_stdout, proc_stderr = proc_ns.communicate(input=stdin_data, timeout=timeout_sec)
+                proc_rc = proc_ns.returncode
             except KeyboardInterrupt:
+                _terminate_process_group(proc_ns, grace_seconds=5.0)
                 phase_record["status"] = "INTERRUPTED"
                 phase_record["duration_seconds"] = round(time.monotonic() - started_at, 2)
                 save_phase_metrics(out_dir, phase, phase_record)
                 raise
             except subprocess.TimeoutExpired:
+                _terminate_process_group(proc_ns, grace_seconds=2.0)
                 phase_record["status"] = "INTERRUPTED"
                 phase_record["duration_seconds"] = round(time.monotonic() - started_at, 2)
                 save_phase_metrics(out_dir, phase, phase_record)
                 raise RuntimeError(f"La phase LLM '{phase}' ({binary}) a dépassé le timeout de {normalized_duration}.")
 
-            if proc.stderr.strip():
-                print(proc.stderr.strip(), file=sys.stderr)
+            if proc_stderr.strip():
+                print(proc_stderr.strip(), file=sys.stderr)
 
             elapsed = round(time.monotonic() - started_at, 2)
             if is_claude_json:
-                response_text, claude_err, meta = parse_claude_json_output(proc.stdout)
+                response_text, claude_err, meta = parse_claude_json_output(proc_stdout)
                 phase_record["conversation_id"] = meta.get("conversation_id") or active_conv_id
                 phase_record["duration_seconds"] = meta.get("duration_seconds") or elapsed
                 phase_record["usage"] = meta.get("usage") or {k: 0 for k in USAGE_KEYS}
                 phase_record["cost_usd"] = meta.get("cost_usd")
-                if proc.returncode != 0 or claude_err:
-                    detail = claude_err or f"code de sortie {proc.returncode}"
+                if proc_rc != 0 or claude_err:
+                    detail = claude_err or f"code de sortie {proc_rc}"
                     phase_record["status"] = "ERROR"
                     phase_record["error"] = detail
                     save_phase_metrics(out_dir, phase, phase_record)
@@ -652,14 +835,14 @@ def invoke_llm_phase(
                 content = response_text.strip()
             else:
                 phase_record["duration_seconds"] = elapsed
-                if proc.returncode != 0:
+                if proc_rc != 0:
                     phase_record["status"] = "ERROR"
-                    phase_record["error"] = f"code de sortie {proc.returncode}"
+                    phase_record["error"] = f"code de sortie {proc_rc}"
                     save_phase_metrics(out_dir, phase, phase_record)
                     raise RuntimeError(
-                        f"La phase LLM '{phase}' ({binary}) a échoué avec le code {proc.returncode}."
+                        f"La phase LLM '{phase}' ({binary}) a échoué avec le code {proc_rc}."
                     )
-                content = proc.stdout.strip()
+                content = proc_stdout.strip()
 
         if not content:
             phase_record["status"] = "ERROR"
@@ -670,7 +853,10 @@ def invoke_llm_phase(
             )
 
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_file.write_text(content + "\n", encoding="utf-8")
+        run_id, compact_hash = _read_current_run_meta(out_dir)
+        run_tag = str(run_id) if run_id is not None else "0"
+        meta_header = f"<!-- sec-audit: run_id={run_tag} compact_sha256={compact_hash} phase={phase} -->\n"
+        output_file.write_text(meta_header + content + "\n", encoding="utf-8")
 
         phase_record["status"] = "SUCCESS"
         phase_record.pop("error", None)
@@ -687,11 +873,27 @@ def invoke_llm_phase(
         return output_file
 
 
+def _read_current_run_meta(out_dir: Path) -> tuple[int | None, str]:
+    """Return (run_id, compact_sha256_prefix) from `<out_dir>/findings-compact.json` if present."""
+    compact_path = out_dir / "findings-compact.json"
+    if not compact_path.is_file():
+        return None, "none"
+    try:
+        raw = compact_path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        data = json.loads(raw.decode("utf-8"))
+        run_id = (data.get("delta") or {}).get("run_id")
+        return (int(run_id) if isinstance(run_id, int) else None), digest
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None, "none"
+
+
 def _resolve_resume_action(
     phase: str,
     output_file: Path,
     metrics: dict[str, Any],
     provider: str | None,
+    current_run_id: int | None = None,
 ) -> tuple[str, str | None]:
     """Return ('skip', None) | ('resume_conv', conv_id) | ('run', None)."""
     saved = (metrics.get("phases") or {}).get(phase) or {}
@@ -700,6 +902,13 @@ def _resolve_resume_action(
     saved_provider = saved.get("provider")
 
     if output_file.is_file() and output_file.stat().st_size > 0 and saved_status != "INTERRUPTED":
+        if current_run_id is not None:
+            meta = extract_llm_output_meta(output_file.read_text(encoding="utf-8", errors="ignore"))
+            file_run_id = meta.get("run_id")
+            if file_run_id is not None and str(file_run_id) != str(current_run_id):
+                return "run", None
+            if file_run_id is None and int(current_run_id) > 1:
+                return "run", None
         return "skip", None
     if saved_status == "INTERRUPTED" and saved_conv and (not provider or provider == "auto" or saved_provider == provider):
         return "resume_conv", str(saved_conv)
@@ -732,6 +941,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_dir = args.out_dir.resolve()
     skills_dir = args.skills_dir.resolve()
     existing_metrics = load_metrics(out_dir) if args.resume else {}
+    current_run_id, _ = _read_current_run_meta(out_dir)
 
     failed_phases: list[str] = []
 
@@ -746,7 +956,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         resume_conv_id: str | None = None
         if args.resume:
-            action, resume_conv_id = _resolve_resume_action(phase, output_file, existing_metrics, args.provider)
+            action, resume_conv_id = _resolve_resume_action(
+                phase, output_file, existing_metrics, args.provider, current_run_id=current_run_id
+            )
             if action == "skip":
                 print(f"[llm:{phase}] --resume : {output_file.name} déjà complet, phase ignorée.")
                 continue

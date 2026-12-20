@@ -97,7 +97,7 @@ if [[ "${1:-}" == "issues" ]]; then
     exit 0
 fi
 
-IMAGE_NAME="${SEC_AUDIT_IMAGE:-sec-audit:latest}"
+IMAGE_NAME="${SEC_AUDIT_IMAGE:-sec-audit:local}"
 MODE="scan"
 OFFLINE=0
 NO_GITIGNORE=0
@@ -114,7 +114,7 @@ PROJECT_NAME=""
 DAST_URL=""
 DAST_API=""
 DAST_API_FORMAT="openapi"
-DAST_IMAGE="${SEC_AUDIT_DAST_IMAGE:-ghcr.io/zaproxy/zaproxy:stable}"
+DAST_IMAGE="${SEC_AUDIT_DAST_IMAGE:-ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c}"
 
 # LLM CLI orchestration options
 LLM_PROVIDER=""
@@ -127,6 +127,11 @@ RESUME=0
 SKIP_TRIAGE=0
 SKIP_LOGIC=0
 DRY_RUN_LLM=0
+
+# CI gate & fail-closed options (P0-2)
+FAIL_ON="none"
+ALLOW_SCANNER_FAILURE=0
+REQUIRE_LLM=0
 
 usage() {
     cat <<'EOF'
@@ -149,17 +154,17 @@ Options de scan déterministe (Phase 1):
   --custom-rules DIR      Monte un dossier de règles Opengrep métier supplémentaires
   --severity LIST         Sévérités Trivy (défaut: HIGH,CRITICAL)
   --name NAME             Nom du projet affiché dans les rapports
-  --image NAME            Nom/tag de l'image Docker (défaut: sec-audit:latest)
+  --image NAME            Nom/tag de l'image Docker (défaut: sec-audit:local)
   --no-cache              Force docker build --no-cache (avec --build)
 
 Options DAST dynamique optionnel (OWASP ZAP — nécessite une instance déployée/démarrée):
   --dast-url URL          Scan passif rapide zap-baseline.py (~1-2 min, sûr sur local/staging)
   --dast-api TARGET       Scan API zap-api-scan.py sur une URL ou un fichier local (local/staging uniquement)
   --dast-api-format FMT   Format du schéma API : openapi | graphql | soap (défaut: openapi)
-  --dast-image IMAGE      Image Docker ZAP (défaut: ghcr.io/zaproxy/zaproxy:stable)
+  --dast-image IMAGE      Image Docker ZAP épinglée par digest (défaut: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:...)
 
 Options LLM CLI headless (Phases 2 & 3 + consolidation finale automatique):
-  --llm PROVIDER          Provider CLI : agy | claude | opencode | auto (détecte agy -> claude -> opencode)
+  --llm PROVIDER          Provider CLI : agy | claude | opencode | auto (détecte agy -> claude ; opencode explicite uniquement)
   --llm-cmd CMD           Commande CLI LLM personnalisée (reçoit le prompt sur stdin ou via {prompt_file})
   --llm-model MODEL       Modèle LLM passé au provider (--model / -m)
   --llm-effort LEVEL      Niveau d'effort de raisonnement pour agy (low|medium|high|xhigh|max)
@@ -169,6 +174,19 @@ Options LLM CLI headless (Phases 2 & 3 + consolidation finale automatique):
   --skip-triage           Ignore la Phase 2 (01-triage-sast)
   --skip-logic            Ignore la Phase 3 (02-business-logic)
   --dry-run-llm           Affiche les commandes LLM exactes sans les exécuter
+  --require-llm           Retourne le code 4 si une phase LLM échoue (sinon simple avertissement)
+
+Options de gate CI (fail-closed):
+  --fail-on SPEC          Échoue (code 1) si le critère matche (défaut: none ; ex: new:HIGH,secret:any, open:MEDIUM)
+  --allow-scanner-failure Ne bloque pas avec le code 3 si un scanner déterministe échoue ou est manquant
+
+Codes de sortie:
+  0   OK
+  1   Gate CI échoué (--fail-on)
+  2   Erreur d'usage / options invalides
+  3   Échec ou absence d'un scanner (fail-closed, sauf --allow-scanner-failure)
+  4   Échec d'une phase LLM (uniquement avec --require-llm)
+  130 Interruption utilisateur (Ctrl+C)
 
   -h, --help              Affiche cette aide
 
@@ -294,6 +312,18 @@ while [[ $# -gt 0 ]]; do
             DRY_RUN_LLM=1
             shift
             ;;
+        --fail-on)
+            FAIL_ON="$2"
+            shift 2
+            ;;
+        --allow-scanner-failure)
+            ALLOW_SCANNER_FAILURE=1
+            shift
+            ;;
+        --require-llm)
+            REQUIRE_LLM=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -352,11 +382,22 @@ run_finalize() {
         return 0
     fi
     ensure_docker
-    docker run --rm \
-        --user "$(id -u):$(id -g)" \
-        -e "SEC_AUDIT_PROJECT_NAME=${PROJECT_NAME}" \
-        -v "${OUT_DIR}:/out" \
-        "${IMAGE_NAME}" finalize
+    local finalize_args=(
+        --rm
+        --user "$(id -u):$(id -g)"
+        -e "SEC_AUDIT_PROJECT_NAME=${PROJECT_NAME}"
+        -e "SEC_AUDIT_NO_GITIGNORE=${NO_GITIGNORE}"
+        -v "${TARGET_REPO}:/src:ro"
+        -v "${OUT_DIR}:/out"
+    )
+    if [[ "${DB_PATH}" != "${OUT_DIR}/sec-audit.db" ]]; then
+        mkdir -p "$(dirname "${DB_PATH}")"
+        finalize_args+=(
+            -e "SEC_AUDIT_DB_PATH=/db/$(basename "${DB_PATH}")"
+            -v "$(cd "$(dirname "${DB_PATH}")" && pwd -P):/db"
+        )
+    fi
+    docker run "${finalize_args[@]}" "${IMAGE_NAME}" finalize
 }
 
 sync_issue_db() {
@@ -386,11 +427,13 @@ run_dast_zap() {
         echo " sec-audit — Phase 1b : DAST passif (OWASP ZAP Baseline)"
         echo " Cible : ${DAST_URL}"
         echo "============================================================"
+        rm -f "${OUT_DIR}/zap-baseline.json" "${OUT_DIR}/zap-baseline.html"
         local zap_net=()
         if [[ "${DAST_URL}" =~ ^https?://(localhost|127\.0\.0\.1|\[::1\])([:/]|$) ]]; then
             zap_net=(--network host)
         fi
-        local zap_rc=0
+        local zap_start zap_dur zap_rc=0 zap_status="ok"
+        zap_start="$(date +%s)"
         docker run --rm \
             "${zap_net[@]}" \
             -v "${OUT_DIR}:/zap/wrk/:rw" \
@@ -399,9 +442,12 @@ run_dast_zap() {
             -t "${DAST_URL}" \
             -J zap-baseline.json \
             -r zap-baseline.html || zap_rc=$?
+        zap_dur="$(($(date +%s) - zap_start))"
         if [[ "${zap_rc}" -ge 3 ]]; then
+            zap_status="error"
             echo "[WARN] OWASP ZAP baseline a retourné une erreur (code ${zap_rc})." >&2
         fi
+        _record_zap_manifest "zap-baseline" "${zap_status}" "${zap_rc}" "${zap_dur}"
         zap_ran=1
     fi
 
@@ -410,6 +456,7 @@ run_dast_zap() {
         echo " sec-audit — Phase 1b : DAST API (OWASP ZAP API Scan)"
         echo " Cible  : ${DAST_API} (format=${DAST_API_FORMAT})"
         echo "============================================================"
+        rm -f "${OUT_DIR}/zap-api.json" "${OUT_DIR}/zap-api.html"
         local zap_net=()
         local api_target="${DAST_API}"
         local extra_mounts=()
@@ -422,7 +469,8 @@ run_dast_zap() {
         elif [[ "${DAST_API}" =~ ^https?://(localhost|127\.0\.0\.1|\[::1\])([:/]|$) ]]; then
             zap_net=(--network host)
         fi
-        local zap_rc=0
+        local zap_start zap_dur zap_rc=0 zap_status="ok"
+        zap_start="$(date +%s)"
         docker run --rm \
             "${zap_net[@]}" \
             -v "${OUT_DIR}:/zap/wrk/:rw" \
@@ -433,9 +481,12 @@ run_dast_zap() {
             -f "${DAST_API_FORMAT}" \
             -J zap-api.json \
             -r zap-api.html || zap_rc=$?
+        zap_dur="$(($(date +%s) - zap_start))"
         if [[ "${zap_rc}" -ge 3 ]]; then
+            zap_status="error"
             echo "[WARN] OWASP ZAP API scan a retourné une erreur (code ${zap_rc})." >&2
         fi
+        _record_zap_manifest "zap-api" "${zap_status}" "${zap_rc}" "${zap_dur}"
         zap_ran=1
     fi
 
@@ -451,6 +502,59 @@ run_dast_zap() {
                 --project-name "${PROJECT_NAME}"
         fi
     fi
+}
+
+_record_zap_manifest() {
+    local zap_name="$1"
+    local zap_status="$2"
+    local zap_rc="$3"
+    local zap_dur="$4"
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+    SEC_AUDIT_MANIFEST="${OUT_DIR}/scan-manifest.json" \
+    SEC_AUDIT_ZAP_NAME="${zap_name}" \
+    SEC_AUDIT_ZAP_STATUS="${zap_status}" \
+    SEC_AUDIT_ZAP_RC="${zap_rc}" \
+    SEC_AUDIT_ZAP_DUR="${zap_dur}" \
+    SEC_AUDIT_ZAP_IMAGE="${DAST_IMAGE}" \
+    python3 - <<'PYEOF'
+import json, os
+from pathlib import Path
+p = Path(os.environ["SEC_AUDIT_MANIFEST"])
+data = {}
+if p.is_file():
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+scanners = data.setdefault("scanners", {})
+scanners[os.environ["SEC_AUDIT_ZAP_NAME"]] = {
+    "status": os.environ["SEC_AUDIT_ZAP_STATUS"],
+    "exit_code": int(os.environ["SEC_AUDIT_ZAP_RC"]),
+    "duration_s": int(os.environ["SEC_AUDIT_ZAP_DUR"]),
+    "version": os.environ["SEC_AUDIT_ZAP_IMAGE"],
+    "files_in_error": [],
+}
+p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PYEOF
+}
+
+evaluate_ci_gate() {
+    local gate_args=(--out-dir "${OUT_DIR}" --fail-on "${FAIL_ON}")
+    if [[ "${ALLOW_SCANNER_FAILURE}" == "1" ]]; then
+        gate_args+=(--allow-scanner-failure)
+    fi
+    if command -v python3 >/dev/null 2>&1 && [[ -d "${TOOL_ROOT}/src/sec_audit" ]]; then
+        PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.gate "${gate_args[@]}"
+        return $?
+    fi
+    ensure_docker
+    docker run --rm --user "$(id -u):$(id -g)" -v "${OUT_DIR}:/out" \
+        --entrypoint python3 "${IMAGE_NAME}" -m sec_audit.gate \
+        --out-dir /out --fail-on "${FAIL_ON}" \
+        $( [[ "${ALLOW_SCANNER_FAILURE}" == "1" ]] && echo "--allow-scanner-failure" )
+    return $?
 }
 
 run_llm_phases() {
@@ -502,16 +606,24 @@ if [[ "${MODE}" == "build" ]]; then
     exit 0
 fi
 
+# Validate --fail-on specification early (exit 2 on invalid syntax)
+if command -v python3 >/dev/null 2>&1 && [[ -d "${TOOL_ROOT}/src/sec_audit" ]]; then
+    PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.gate --validate --fail-on "${FAIL_ON}" || exit 2
+fi
+
 TARGET_REPO="${TARGET_REPO:-.}"
 if [[ ! -d "${TARGET_REPO}" ]]; then
     echo "Erreur : dossier cible inexistant (${TARGET_REPO})." >&2
-    exit 1
+    exit 2
 fi
 TARGET_REPO="$(cd "${TARGET_REPO}" && pwd -P)"
 PROJECT_NAME="${PROJECT_NAME:-$(basename "${TARGET_REPO}")}"
 OUT_DIR="${OUT_DIR:-${TARGET_REPO}/.audit-report}"
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd -P)"
+if [[ ! -f "${OUT_DIR}/.gitignore" ]]; then
+    printf '*\n' > "${OUT_DIR}/.gitignore"
+fi
 DB_PATH="${DB_PATH:-${OUT_DIR}/sec-audit.db}"
 
 if [[ "${MODE}" == "finalize" ]]; then
@@ -537,6 +649,15 @@ if [[ "${RESUME}" == "1" && -s "${OUT_DIR}/findings-compact.json" ]]; then
 fi
 
 if [[ "${SKIP_PHASE1}" != "1" ]]; then
+    # Archiver les anciens rapports LLM/finaux avant un nouveau scan Phase 1 (P0-1)
+    PREV_DIR="${OUT_DIR}/previous"
+    for stale_file in TRIAGE.md LOGIC_AUDIT.md AUDIT_REPORT.md AUDIT_REPORT.html; do
+        if [[ -f "${OUT_DIR}/${stale_file}" ]]; then
+            mkdir -p "${PREV_DIR}"
+            mv -f "${OUT_DIR}/${stale_file}" "${PREV_DIR}/${stale_file}"
+        fi
+    done
+
     ensure_docker
     if ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
         echo "[sec-audit] Image ${IMAGE_NAME} absente localement. Construction initiale..."
@@ -572,13 +693,17 @@ if [[ "${SKIP_PHASE1}" != "1" ]]; then
     if [[ -n "${CUSTOM_RULES_DIR}" ]]; then
         if [[ ! -d "${CUSTOM_RULES_DIR}" ]]; then
             echo "Erreur : dossier de règles custom inexistant (${CUSTOM_RULES_DIR})." >&2
-            exit 1
+            exit 2
         fi
         CUSTOM_RULES_DIR="$(cd "${CUSTOM_RULES_DIR}" && pwd -P)"
         DOCKER_ARGS+=(-v "${CUSTOM_RULES_DIR}:/custom-rules:ro")
     fi
 
-    docker run "${DOCKER_ARGS[@]}" "${IMAGE_NAME}" scan
+    DOCKER_RC=0
+    docker run "${DOCKER_ARGS[@]}" "${IMAGE_NAME}" scan || DOCKER_RC=$?
+    if [[ "${DOCKER_RC}" -eq 130 ]]; then
+        exit 130
+    fi
 fi
 
 # Phase 1b (optionnelle): DAST dynamique OWASP ZAP sur une instance déjà démarrée
@@ -592,10 +717,22 @@ if [[ "${SKIP_PHASE1}" != "1" || -n "${DAST_URL}" || -n "${DAST_API}" ]]; then
 fi
 
 # Phases 2 & 3 + Consolidation finale (si --llm ou --llm-cmd actif)
+LLM_FAILED=0
 if [[ "${HAS_LLM}" == "1" ]]; then
     LLM_RC=0
     run_llm_phases || LLM_RC=$?
-    if [[ "${DRY_RUN_LLM}" != "1" && "${LLM_RC}" != "130" ]]; then
+    if [[ "${LLM_RC}" -eq 130 ]]; then
+        exit 130
+    fi
+    if [[ "${LLM_RC}" -ne 0 ]]; then
+        LLM_FAILED=1
+        if [[ "${REQUIRE_LLM}" == "1" ]]; then
+            echo "[ERR] Phase LLM en échec (code ${LLM_RC}) avec --require-llm actif." >&2
+        else
+            echo "[WARN] Phase LLM en échec (code ${LLM_RC}) ; --require-llm absent, poursuite vers la consolidation et le gate." >&2
+        fi
+    fi
+    if [[ "${DRY_RUN_LLM}" != "1" ]]; then
         echo "============================================================"
         echo " sec-audit — Phase 4 : Consolidation du rapport final"
         echo "============================================================"
@@ -603,5 +740,28 @@ if [[ "${HAS_LLM}" == "1" ]]; then
             run_finalize
         fi
     fi
-    exit "${LLM_RC}"
 fi
+
+# Évaluation finale fail-closed + gate CI (--fail-on)
+if [[ "${DRY_RUN_LLM}" == "1" ]]; then
+    exit 0
+fi
+
+if [[ "${DOCKER_RC:-0}" -ne 0 && "${ALLOW_SCANNER_FAILURE}" != "1" ]]; then
+    echo "[ERR] Le conteneur d'analyse Phase 1 a échoué (code ${DOCKER_RC})." >&2
+    exit 3
+fi
+
+GATE_RC=0
+evaluate_ci_gate || GATE_RC=$?
+
+if [[ "${GATE_RC}" -eq 3 ]]; then
+    exit 3
+fi
+if [[ "${LLM_FAILED}" == "1" && "${REQUIRE_LLM}" == "1" ]]; then
+    exit 4
+fi
+if [[ "${GATE_RC}" -ne 0 ]]; then
+    exit "${GATE_RC}"
+fi
+exit 0

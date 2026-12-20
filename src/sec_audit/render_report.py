@@ -6,9 +6,12 @@ import argparse
 import html
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from sec_audit.issue_db import extract_llm_output_meta
 
 INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
@@ -33,9 +36,17 @@ def _strip_triage_json_block(md_text: str) -> str:
 def _is_pure_false_positive(finding: dict[str, Any]) -> bool:
     tstatus = str(finding.get("triage_status") or "")
     lstatus = str(finding.get("lifecycle_status") or "")
+    sev = str(finding.get("severity") or "").upper()
     if tstatus == "LLM_HYGIENE_ACTION":
         return False
-    return lstatus == "FALSE_POSITIVE" or tstatus == "LLM_FALSE_POSITIVE"
+    # Explicit human FALSE_POSITIVE decision can be hidden by default
+    if lstatus == "FALSE_POSITIVE":
+        return True
+    # P0-3: LLM_FALSE_POSITIVE is hidden by default ONLY for severity < HIGH.
+    # HIGH and CRITICAL LLM FP suggestions remain visible by default for human confirmation.
+    if tstatus == "LLM_FALSE_POSITIVE":
+        return sev not in ("CRITICAL", "HIGH")
+    return False
 
 
 def _format_inline_md(text: str) -> str:
@@ -276,6 +287,30 @@ def render_markdown_summary(
         "",
     ]
 
+    manifest = data.get("manifest") or {}
+    manifest_scanners = manifest.get("scanners") if isinstance(manifest, dict) else None
+    if isinstance(manifest_scanners, dict) and manifest_scanners:
+        ver_parts = [
+            f"`{name}`={info.get('version', '?')} ({info.get('status', '?')}, {info.get('duration_s', 0)}s)"
+            for name, info in manifest_scanners.items()
+            if isinstance(info, dict)
+        ]
+        if ver_parts:
+            lines.append(f"- **Versions scanners** : {', '.join(ver_parts)}")
+        rules_ref = manifest.get("rules_ref")
+        if rules_ref and rules_ref != "unknown":
+            lines.append(f"- **Réf. règles Opengrep** : `{rules_ref}`")
+        digests = manifest.get("tool_digests") or {}
+        if any(digests.values()):
+            dig_parts = [f"{k}=`{v}`" for k, v in digests.items() if v]
+            lines.append(f"- **Digests épinglés** : {', '.join(dig_parts)}")
+        files_in_error = summary.get("files_in_error") or {}
+        if files_in_error:
+            err_parts = [f"`{sc}` ({len(flist)} fichier(s) : {', '.join(flist[:5])})" for sc, flist in files_in_error.items() if flist]
+            if err_parts:
+                lines.append(f"- **Fichiers en erreur de parsing (partiel)** : {'; '.join(err_parts)}")
+        lines.append("")
+
     if delta:
         lines.extend(
             [
@@ -401,7 +436,17 @@ def render_autonomous_html(
             hygiene_findings.append(f)
 
         triage_badge = ""
-        if tstatus in TRIAGE_LABELS:
+        if tstatus == "LLM_FALSE_POSITIVE" and sev_val.upper() in ("CRITICAL", "HIGH"):
+            triage_badge = (
+                '<br><span class="badge triage-confirm" style="margin-top:4px">'
+                'FP suggéré par LLM : à confirmer</span>'
+            )
+        elif tstatus == "LLM_FALSE_POSITIVE":
+            triage_badge = (
+                '<br><span class="badge triage-fp" style="margin-top:4px">'
+                'FP suggéré par LLM</span>'
+            )
+        elif tstatus in TRIAGE_LABELS:
             tlabel, tcls = TRIAGE_LABELS[tstatus]
             triage_badge = f'<br><span class="badge {tcls}" style="margin-top:4px">{html.escape(tlabel)}</span>'
 
@@ -479,6 +524,45 @@ def render_autonomous_html(
                 <div><strong>Mémorisées (FP / Risque accepté) :</strong> {int(delta.get('suppressed_by_db', 0))}</div>
             </div>
             {fixed_html}
+        </section>
+        """
+
+    manifest = data.get("manifest") or {}
+    manifest_section = ""
+    if isinstance(manifest, dict) and isinstance(manifest.get("scanners"), dict) and manifest["scanners"]:
+        sc_tags = []
+        for sc_name, sc_info in manifest["scanners"].items():
+            if not isinstance(sc_info, dict):
+                continue
+            sc_tags.append(
+                f'<span class="tag"><strong>{html.escape(str(sc_name))}</strong> '
+                f'{html.escape(str(sc_info.get("version", "?")))} '
+                f'({html.escape(str(sc_info.get("status", "?")))}, {int(sc_info.get("duration_s", 0))}s)</span>'
+            )
+        rules_ref = str(manifest.get("rules_ref") or "")
+        if rules_ref and rules_ref != "unknown":
+            sc_tags.append(f'<span class="tag">rules_ref=<code>{html.escape(rules_ref[:12])}</code></span>')
+        digests = manifest.get("tool_digests") or {}
+        for dk, dv in digests.items():
+            if dv:
+                sc_tags.append(f'<span class="tag">{html.escape(str(dk))}=<code>{html.escape(str(dv))}</code></span>')
+        files_in_error = summary.get("files_in_error") or {}
+        err_note = ""
+        if files_in_error:
+            err_items = "".join(
+                f"<li><code>{html.escape(str(sc))}</code> : "
+                + ", ".join(f"<code>{html.escape(str(fp))}</code>" for fp in flist[:10])
+                + "</li>"
+                for sc, flist in files_in_error.items()
+                if flist
+            )
+            if err_items:
+                err_note = f'<div class="triage-note"><strong>Fichiers en erreur (analyse partielle) :</strong><ul>{err_items}</ul></div>'
+        manifest_section = f"""
+        <section class="panel">
+            <h2>Traçabilité &amp; versions des scanners</h2>
+            <div class="tags">{"".join(sc_tags)}</div>
+            {err_note}
         </section>
         """
 
@@ -638,6 +722,7 @@ def render_autonomous_html(
   </div>
 
   {delta_section}
+  {manifest_section}
   {hygiene_section}
   {sbom_section}
   {llm_sections}
@@ -763,14 +848,33 @@ def render_reports(out_dir: Path, project_name: str | None = None, is_final: boo
     triage_md = None
     logic_md = None
     llm_metrics = None
+    current_run_id = (data.get("delta") or {}).get("run_id")
     if is_final:
         triage_file = out_dir / "TRIAGE.md"
         logic_file = out_dir / "LOGIC_AUDIT.md"
         metrics_file = out_dir / "llm-metrics.json"
         if triage_file.is_file():
-            triage_md = triage_file.read_text(encoding="utf-8")
+            raw_triage = triage_file.read_text(encoding="utf-8")
+            t_run = extract_llm_output_meta(raw_triage).get("run_id")
+            if current_run_id is not None and t_run is not None and str(t_run) != str(current_run_id):
+                print(
+                    f"[WARN][render] TRIAGE.md périmé ignoré (run_id={t_run} != run courant {current_run_id}).",
+                    file=sys.stderr,
+                )
+                triage_md = f"_Rapport `TRIAGE.md` périmé ignoré (`run_id={t_run}` ≠ run courant `{current_run_id}`)._"
+            else:
+                triage_md = raw_triage
         if logic_file.is_file():
-            logic_md = logic_file.read_text(encoding="utf-8")
+            raw_logic = logic_file.read_text(encoding="utf-8")
+            l_run = extract_llm_output_meta(raw_logic).get("run_id")
+            if current_run_id is not None and l_run is not None and str(l_run) != str(current_run_id):
+                print(
+                    f"[WARN][render] LOGIC_AUDIT.md périmé ignoré (run_id={l_run} != run courant {current_run_id}).",
+                    file=sys.stderr,
+                )
+                logic_md = f"_Rapport `LOGIC_AUDIT.md` périmé ignoré (`run_id={l_run}` ≠ run courant `{current_run_id}`)._"
+            else:
+                logic_md = raw_logic
         if metrics_file.is_file():
             try:
                 llm_metrics = json.loads(metrics_file.read_text(encoding="utf-8"))

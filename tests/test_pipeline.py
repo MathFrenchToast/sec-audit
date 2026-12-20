@@ -365,7 +365,8 @@ class TestLLMRunner(unittest.TestCase):
         self.assertIn("--settings", cmd_in)
         settings_idx = cmd_in.index("--settings") + 1
         settings_payload = json.loads(cmd_in[settings_idx])
-        self.assertIn("command(*)", settings_payload["permissions"]["allow"])
+        self.assertNotIn("command(*)", settings_payload["permissions"]["allow"])
+        self.assertIn("command(rg)", settings_payload["permissions"]["allow"])
         self.assertIn("write_file(*)", settings_payload["permissions"]["deny"])
         self.assertIn("read_url(*)", settings_payload["permissions"]["deny"])
         self.assertIn("command(rm)", settings_payload["permissions"]["deny"])
@@ -485,7 +486,9 @@ class TestLLMRunner(unittest.TestCase):
             timeout_str="30s",
         )
         self.assertTrue(out_stdin.is_file())
-        self.assertTrue(out_stdin.read_text(encoding="utf-8").startswith("# OK STDIN "))
+        stdin_txt = out_stdin.read_text(encoding="utf-8")
+        self.assertIn("<!-- sec-audit:", stdin_txt)
+        self.assertIn("# OK STDIN ", stdin_txt)
 
         out_file = self.out_in / "LOGIC_AUDIT.md"
         invoke_llm_phase(
@@ -501,7 +504,9 @@ class TestLLMRunner(unittest.TestCase):
             timeout_str="30s",
         )
         self.assertTrue(out_file.is_file())
-        self.assertTrue(out_file.read_text(encoding="utf-8").startswith("# OK FILE "))
+        file_txt = out_file.read_text(encoding="utf-8")
+        self.assertIn("<!-- sec-audit:", file_txt)
+        self.assertIn("# OK FILE ", file_txt)
 
     def test_claude_json_metrics_resume_and_report_rendering(self) -> None:
         claude_raw = json.dumps(
@@ -760,17 +765,18 @@ class TestIssueDatabase(unittest.TestCase):
         self.assertIn("debug.log", hashes_all)
 
     def test_apply_triage_distinguishes_hygiene_from_pure_fp_and_respects_human(self) -> None:
+        (self.repo / "uv.lock").write_text("name = 'soupsieve'\nversion = '2.10'\n", encoding="utf-8")
         f_tp = {
             "id": "F-001", "scanner": "opengrep", "category": "sast", "severity": "HIGH",
             "rule_id": "sql-inj", "file": "app.py", "line": 2, "message": "SQLi", "cwe": ["CWE-89"], "snippet": "2: db.exec(q)",
         }
         f_hygiene = {
             "id": "F-002", "scanner": "trivy", "category": "sca", "severity": "HIGH",
-            "rule_id": "CVE-2025-1111", "file": "uv.lock", "line": 10, "message": "soupsieve 2.10", "cwe": [], "snippet": "",
+            "rule_id": "CVE-2025-1111", "file": "uv.lock", "line": 2, "message": "soupsieve 2.10", "cwe": [], "snippet": "",
         }
         f_fp = {
             "id": "F-003", "scanner": "opengrep", "category": "sast", "severity": "MEDIUM",
-            "rule_id": "xss-innerhtml", "file": "app.py", "line": 20, "message": "innerHTML", "cwe": ["CWE-79"], "snippet": "20: el.innerHTML = escapeHtml(x)",
+            "rule_id": "xss-innerhtml", "file": "app.py", "line": 2, "message": "innerHTML", "cwe": ["CWE-79"], "snippet": "2: el.innerHTML = escapeHtml(x)",
         }
         f_human = {
             "id": "F-004", "scanner": "opengrep", "category": "sast", "severity": "HIGH",
@@ -781,16 +787,18 @@ class TestIssueDatabase(unittest.TestCase):
 
         # Set explicit human decision on F-004 -> must NEVER be overwritten by LLM triage
         set_issue_status(self.db, "F-004", "ACCEPTED_RISK", reason="Human decision", src_dir=self.repo, out_dir=self.out)
+        fps_by_rule = {it["rule_id"]: it["fingerprint"] for it in list_issues(self.db)}
 
         triage_md = (
+            "<!-- sec-audit: run_id=1 compact_sha256=test phase=triage -->\n"
             "# Triage\n\nSynthèse.\n\n"
             "```json sec-audit-triage\n"
             + json.dumps(
                 [
-                    {"id": "F-001", "verdict": "VRAI_POSITIF", "action_required": True, "reason": "Injection réelle", "related_files": ["app.py"]},
-                    {"id": "F-002", "verdict": "NON_ATTEIGNABLE", "action_required": True, "reason": "soupsieve 2.10 non utilisé en Py3.12 ; purger uv.lock", "related_files": ["uv.lock"]},
-                    {"id": "F-003", "verdict": "FAUX_POSITIF", "action_required": False, "reason": "Protégé par escapeHtml()", "related_files": ["app.py"]},
-                    {"id": "F-004", "verdict": "FAUX_POSITIF", "action_required": False, "reason": "Should not override human", "related_files": ["auth.py"]},
+                    {"id": "F-001", "fingerprint": fps_by_rule["sql-inj"], "verdict": "VRAI_POSITIF", "action_required": True, "reason": "Injection réelle", "related_files": ["app.py"]},
+                    {"id": "F-002", "fingerprint": fps_by_rule["CVE-2025-1111"], "verdict": "NON_ATTEIGNABLE", "action_required": True, "reason": "soupsieve 2.10 non utilisé en Py3.12 ; purger uv.lock", "related_files": ["uv.lock"], "evidence": [{"file": "uv.lock", "line": 2}]},
+                    {"id": "F-003", "fingerprint": fps_by_rule["xss-innerhtml"], "verdict": "FAUX_POSITIF", "action_required": False, "reason": "Protégé par escapeHtml()", "related_files": ["app.py"], "evidence": [{"file": "app.py", "line": 2}]},
+                    {"id": "F-004", "fingerprint": fps_by_rule["tls-verify"], "verdict": "FAUX_POSITIF", "action_required": False, "reason": "Should not override human", "related_files": ["auth.py"], "evidence": [{"file": "auth.py", "line": 1}]},
                 ]
             )
             + "\n```\n"
@@ -804,16 +812,16 @@ class TestIssueDatabase(unittest.TestCase):
         self.assertEqual(st["false_positive"], 1)
         self.assertEqual(st["skipped_human"], 1)
 
-        # Verify DB states: F-002 stays OPEN (hygiene), F-003 becomes FALSE_POSITIVE, F-004 stays ACCEPTED_RISK
+        # Verify DB states: F-002 stays OPEN (hygiene), F-003 stays active (P0-3: LLM FP is suggestion), F-004 stays ACCEPTED_RISK
         by_rule = {it["rule_id"]: it for it in list_issues(self.db)}
         self.assertEqual(by_rule["CVE-2025-1111"]["status"], "OPEN")
         self.assertEqual(by_rule["CVE-2025-1111"]["triage_status"], "LLM_HYGIENE_ACTION")
-        self.assertEqual(by_rule["xss-innerhtml"]["status"], "FALSE_POSITIVE")
+        self.assertNotEqual(by_rule["xss-innerhtml"]["status"], "FALSE_POSITIVE")
         self.assertEqual(by_rule["xss-innerhtml"]["triage_status"], "LLM_FALSE_POSITIVE")
         self.assertEqual(by_rule["tls-verify"]["status"], "ACCEPTED_RISK")
         self.assertEqual(by_rule["tls-verify"]["triage_status"], "HUMAN_OVERRIDE")
 
-        # Render final HTML: Hygiene box visible, pure FP toggle present for 1 FP (not 2!), JSON block stripped from prose
+        # Render final HTML: Hygiene box visible, pure FP toggle present for 1 MEDIUM LLM FP (not 2!), JSON block stripped from prose
         md_path, html_path = render_reports(self.out, "demo-triage", is_final=True)
         html_text = html_path.read_text(encoding="utf-8")
         self.assertIn("Actions d'hygiène &amp; purge de dépendances recommandées (1)", html_text)

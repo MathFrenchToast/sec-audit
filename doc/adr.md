@@ -4,7 +4,7 @@
 
 * **Statut** : Accepté
 * **Contexte** : L'adoption d'un outil d'audit local échoue généralement à cause de la friction d'installation (versions divergentes de `gitleaks`, `trivy`, `opengrep`, `python`, conflits d'OS). Le projet `sonar_sast` a montré l'efficacité d'une approche Docker éphémère, mais impose la copie de scripts dans le dépôt cible et un démarrage lent d'un serveur JVM.
-* **Décision** : Emballer tous les scanners, les règles SAST et le moteur de normalisation/rapport dans une **unique image Docker multi-stage** (`sec-audit:latest`), pilotée par un wrapper CLI `bin/sec-audit` qui monte le dépôt cible en **lecture seule (`:ro`)** et écrit les livrables dans un dossier de sortie dédié (`.audit-report/`).
+* **Décision** : Emballer tous les scanners, les règles SAST et le moteur de normalisation/rapport dans une **unique image Docker multi-stage** (`sec-audit:local`), avec toutes les images sources épinglées par `<version>@sha256:<digest>`, pilotée par un wrapper CLI `bin/sec-audit` qui monte le dépôt cible en **lecture seule (`:ro`)** et écrit les livrables dans un dossier de sortie dédié (`.audit-report/`, protégé par un `.gitignore` contenant `*`).
 * **Conséquences** :
   * Zéro installation sur le poste développeur (seul Docker est requis).
   * Aucune modification du dépôt audité.
@@ -81,25 +81,26 @@
 
 ---
 
-## ADR-007 : Orchestration agnostique des CLI LLM en mode headless lecture seule (`agy`, `claude -p`, `opencode`, `--llm-cmd`)
+## ADR-007 : Orchestration agnostique des CLI LLM en mode headless (`agy`, `claude -p`, `opencode`, `--llm-cmd`)
 
-* **Statut** : Accepté
-* **Contexte** : Pour obtenir un rapport consolidé en une seule commande sans intervention manuelle entre les phases, `sec-audit` doit pouvoir piloter différents agents LLM en ligne de commande (`agy` pour Antigravity CLI, `claude -p` pour Claude Code, `opencode run`, ou toute CLI personnalisée).
+* **Statut** : Accepté (mis à jour en Lot 1 / P0-4 & P0-7)
+* **Contexte** : Pour obtenir un rapport consolidé en une seule commande sans intervention manuelle entre les phases, `sec-audit` pilote différents agents LLM en ligne de commande (`agy`, `claude -p`, `opencode run`, ou `--llm-cmd`). Ces CLI s'exécutent avec le dépôt audité comme répertoire courant : un dépôt potentiellement hostile peut contenir des fichiers de configuration, hooks, serveurs MCP ou secrets locaux (`.env`, `*.pem`, `*.tfstate`).
 * **Décision** :
-  * Exécuter les phases 2 (`01-triage-sast.md`) et 3 (`02-business-logic.md`) via `src/sec_audit/llm_runner.py` en mode **headless lecture seule** : le LLM inspecte le dépôt et `findings-compact.json`, renvoie uniquement le Markdown sur `stdout`, et `sec-audit` écrit lui-même `TRIAGE.md` et `LOGIC_AUDIT.md`, puis déclenche automatiquement `--finalize`.
-  * Adaptateurs natifs vérifiés :
-    * **`agy`** : `agy -p <prompt> --sandbox --output-format json --disable-slash-commands --print-timeout <durée> --settings <readonly_permissions_json>` (+ `--add-dir <out_dir>` si le dossier de sortie est hors du dépôt, `--model`, `--effort`). Grâce à la précédence `Deny > Ask > Allow`, le JSON `--settings` éphémère combine `allow: ["read_file(...)", "command(*)"]` (évitant les faux refus sur les redirections `2>/dev/null`, pipelines `awk`/`sed` ou brace expansions) avec une liste `deny` stricte (`write_file(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, `command(rm/mv/cp/git push/curl/wget/sudo/...)`) et le confinement OS `--sandbox` — sans jamais recourir à `--dangerously-skip-permissions`.
-    * **`claude`** : `claude -p <prompt> --allowedTools "Read,Glob,Grep" --output-format text` (+ `--model`), strictement borné aux outils de lecture.
-    * **`opencode`** : `opencode run <prompt>` (+ `-m <model>`).
-    * **`--llm-cmd`** : commande générique recevant le prompt sur `stdin` ou via le placeholder `{prompt_file}`.
+  * Exécuter les phases 2 (`01-triage-sast.md`) et 3 (`02-business-logic.md`) via `src/sec_audit/llm_runner.py` avec drainage asynchrone de `stderr`, chien de garde temporel (`threading.Timer`) et terminaison du groupe de processus (`start_new_session=True` + `os.killpg` SIGTERM/SIGKILL) pour éviter tout interblocage ou processus orphelin (P0-7).
+  * Appliquer un durcissement explicite et documenté honnêtement par provider (P0-4) :
+    * **`claude`** : détecte les flags disponibles via `claude --help`. Active `--restricted --strict-mcp-config --allowedTools Read,Glob,Grep --output-format json` (ou repli avec avertissement sur `--setting-sources user --strict-mcp-config`), ajoute `--settings` refusant la lecture des fichiers de secrets (`Read(./.env*)`, `Read(**/.env*)`, `Read(**/*.pem)`, `Read(**/*.key)`, `Read(**/id_rsa*)`, `Read(**/*.tfstate*)`, `Read(**/.npmrc)`, `Read(**/.pypirc)`, `Read(**/.netrc)`) et `--add-dir <out_dir>` si le dossier de sortie est externe.
+    * **`agy`** : `agy -p <prompt> --sandbox --output-format stream-json --disable-slash-commands --print-timeout <durée> --settings <readonly_permissions_json>` (+ `--add-dir <out_dir>` si externe). Vérifié sur la doc officielle Antigravity (`sandbox` & `permissions`) : `--sandbox` coupe le réseau sortant par défaut via namespaces Linux / Seatbelt et masque les chemins hôte sensibles (`~/.ssh`, `.env`), tandis que le répertoire projet reste monté ; le JSON `--settings` applique `Deny > Ask > Allow` avec une **liste blanche stricte de commandes** (`rg`, `grep`, `ls`, `cat`, `head`, `tail`, `wc`, `git ls-files`, `git log`, `git show`, `find` — sans `command(*)`), le refus de `write_file(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, `command(regex:.*-(delete|exec).*)` et des `read_file(...)` sur les fichiers de secrets.
+    * **`opencode`** : **retiré de `detect_provider()`** (`--llm auto` ne le sélectionne plus). Sur `--llm opencode` explicite, affiche un avertissement clair indiquant l'absence de garantie lecture seule et injecte `OPENCODE_CONFIG_CONTENT` en best-effort (`edit`/`bash`/`shell`/`webfetch` à `deny`).
+    * **`--llm-cmd`** : aucune restriction n'est appliquée par `sec-audit` (responsabilité utilisateur).
 * **Conséquences** :
-  * Zéro risque de modification accidentelle du code source audité par le LLM.
-  * Un développeur ou DevSecOps obtient le rapport final consolidé (`AUDIT_REPORT.html` + `AUDIT_REPORT.md`) en une seule commande (`sec-audit --llm agy .` ou `sec-audit --llm claude .`).
+  * Les garanties de confinement de chaque adaptateur sont transparentes et vérifiées, sans sur-promesse « zéro risque ».
+  * Le mode `--llm auto` ne sélectionne que des providers capables d'appliquer des restrictions explicites (`agy` ou `claude`).
 * **Sources officielles** :
   * Antigravity CLI Headless Mode : https://antigravity.google/docs/cli/headless.md
-  * Antigravity CLI Reference : https://antigravity.google/docs/cli/reference.md
-  * Antigravity Permissions : https://antigravity.google/docs/permissions.md
-  * Claude Code Headless / Print Mode (`claude -p`, `--allowedTools`) : https://code.claude.com/ — https://docs.anthropic.com/
+  * Antigravity Sandbox : https://antigravity.google/docs/sandbox
+  * Antigravity Permissions : https://antigravity.google/docs/permissions
+  * Claude Code CLI (`--restricted`, `--strict-mcp-config`, `--settings`, `--add-dir`) : https://code.claude.com/ — https://docs.anthropic.com/
+  * OpenCode Configuration & Permissions (`OPENCODE_CONFIG_CONTENT`) : https://opencode.ai/docs/permissions/
   * Google AI / Gemini Safety Filters & Defensive Coding Best Practices : https://ai.google.dev/ — https://aistudio.google.com/docs/troubleshooting
 
 ---
@@ -138,8 +139,8 @@
 * **Statut** : Accepté
 * **Contexte** : L'analyse statique et la revue LLM couvrent le code source sans déploiement, mais ne testent pas le comportement HTTP réel en exécution (en-têtes CSP/HSTS/CORS, cookies `HttpOnly`/`Secure`/`SameSite`, endpoints debug exposés, stacktraces, injections API actives).
 * **Décision** :
-  * Garder le DAST strictement **optionnel** (ne pas alourdir `sec-audit:latest` avec Java/ZAP ni tenter de démarrer arbitrairement les dépôts).
-  * Invoquer l'image officielle `ghcr.io/zaproxy/zaproxy:stable` via `--dast-url` (`zap-baseline.py -J zap-baseline.json -r zap-baseline.html`) et `--dast-api` (`zap-api-scan.py -f openapi|graphql|soap -J zap-api.json -r zap-api.html`), avec `--network host` automatique pour les cibles `localhost`/`127.0.0.1`.
+  * Garder le DAST strictement **optionnel** (ne pas alourdir `sec-audit:local` avec Java/ZAP ni tenter de démarrer arbitrairement les dépôts).
+  * Invoquer l'image officielle épinglée par digest `ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c` via `--dast-url` (`zap-baseline.py -J zap-baseline.json -r zap-baseline.html`) et `--dast-api` (`zap-api-scan.py -f openapi|graphql|soap -J zap-api.json -r zap-api.html`), avec purge préalable des anciens `zap-*.json` et enregistrement dans `scan-manifest.json`.
   * Parser le JSON traditionnel ZAP dans `normalize.py` (catégorie `dast`) afin d'unifier les résultats dans `findings-compact.json`, le triage LLM Phase 2 et `AUDIT_REPORT.html`.
 * **Sources officielles** :
   * OWASP ZAP Docker (`zap-baseline.py`, `zap-api-scan.py`, `-J` JSON report) : https://www.zaproxy.org/docs/docker/
@@ -157,3 +158,22 @@
   * Utiliser les fichiers modifiés comme points d'entrée multi-fichiers en Phase 3 (et basculer en revue complète si un fichier socle auth/security/route change ou si `--full` est passé).
 * **Sources officielles** :
   * Opengrep v2.0+ (`--taint-intrafile`, `--enable-interfile`, `--interfile-timeout`) : https://github.com/opengrep/opengrep — https://opengrep.dev/
+
+---
+
+## ADR-012 : Fiabilité du gate CI, épinglage supply chain et anti-injection de prompt (Lot 1 / P0)
+
+* **Statut** : Accepté
+* **Contexte** : Pour qu'un outil d'audit serve de gate CI fiable sur des dépôts potentiellement non fiables, il ne peut tolérer ni la réapplication d'un triage périmé sur des IDs `F-NNN` renumérotés, ni l'échec silencieux d'un scanner, ni la suppression automatique d'une faille `HIGH`/`CRITICAL` par un LLM influencé par un commentaire du dépôt, ni des tags flottants (`:latest`, `@main`) exposés aux compromissions de chaîne d'approvisionnement (ex. incident Trivy mars 2026 `GHSA-69fq-xp46-6x23`).
+* **Décision** :
+  1. **Liaison `run_id` + empreintes stables (P0-1)** : chaque sortie LLM porte un en-tête `<!-- sec-audit: run_id=<N> compact_sha256=<hash> phase=<phase> -->` ; `apply_triage_to_db`, `render_report --final` et `--resume` refusent tout fichier périmé ; `sec-audit-triage` mappe par `fingerprint` (sans plage en JSON ; repli Markdown plafonné à 10 éléments) et les anciens rapports sont archivés dans `.audit-report/previous/` avant chaque Phase 1.
+  2. **Mode fail-closed & gate pur (P0-2)** : purge `rm -f` avant chaque scanner, génération de `scan-manifest.json` (incluant `files_in_error` extraits des `toolExecutionNotifications` d'Opengrep), fonction pure `evaluate_gate(findings, spec)` (`src/sec_audit/gate.py` -> `gate.json`), et codes de sortie normalisés (`0` OK, `1` gate échoué, `2` usage, `3` scanner en échec/manquant sauf `--allow-scanner-failure`, `4` échec LLM avec `--require-llm`, `130` interruption).
+  3. **FP LLM comme suggestion + preuves vérifiées + règle CWE-1427 (P0-3)** : un `FAUX_POSITIF` LLM laisse le `status` actif (`triage_status = LLM_FALSE_POSITIVE`), exige un champ `evidence` vérifié sur disque (sinon rétrogradé en `A_CONFIRMER`), reste visible et bloquant au gate pour `HIGH`/`CRITICAL` (`FP suggéré par LLM : à confirmer`) ; ajout de `rulesets/custom/prompt-injection-comments.yaml` (CWE-1427).
+  4. **Rédaction défensive des snippets (P0-5)** : classification `secret` élargie aux motifs `password`/`token`/`credential`/`hardcoded` et CWE-798/259/321 + passe `redact_snippet()` sur tous les snippets (affectations littérales, motifs AWS/GitHub/Slack/PEM, chaînes haute entropie > 4.0).
+  5. **Épinglage supply chain (P0-6)** : digests `@sha256:` sur `trivy:0.77.0`, `gitleaks:v8.30.1`, `python:3.12-slim` et `zaproxy:2.17.1`, `OPENGREP_VERSION=v2.2.0` vérifié par `sha256sum -c`, `OPENGREP_RULES_REF` figé sur un SHA de commit ; reportés dans `scan-manifest.json` et les rapports.
+  6. **Détection des fichiers socles sécurité (P0-8)** : tokenisation des segments de chemin et camelCase (`is_core_security_path`) évitant les faux positifs `author.py`/`guardian.py` (note : `lib/sessionStorage.ts` reste intentionnellement classé `True` via le token `session`).
+* **Sources officielles** :
+  * Trivy Supply Chain Advisory (GHSA-69fq-xp46-6x23) : https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23
+  * CWE-1427 (LLM Prompt Injection) : https://cwe.mitre.org/data/definitions/1427.html
+  * Opengrep CLI Exit Codes : https://opengrep.dev/
+  * Gitleaks & Trivy CLI Exit Codes : https://github.com/gitleaks/gitleaks — https://trivy.dev/

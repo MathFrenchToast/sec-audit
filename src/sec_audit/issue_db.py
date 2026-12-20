@@ -17,10 +17,12 @@ import json
 import re
 import sqlite3
 import subprocess
+import sys
 from collections import Counter
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 VALID_STATUSES = (
     "NEW",
@@ -56,12 +58,60 @@ DEFAULT_HASH_SKIP_DIRS = {
     "obj",
 }
 
-CORE_SECURITY_PATH_RE = re.compile(
-    r"(^|/)(security|auth|authentication|authorization|middleware|middlewares|"
-    r"route|routes|router|routing|firewall|guard|guards|rbac|acl|permission|permissions|"
-    r"jwt|session|sessions|oauth|oidc|csrf|cors)([^/]*)$",
-    re.IGNORECASE,
+CORE_SECURITY_KEYWORDS = frozenset(
+    {
+        "security",
+        "auth",
+        "authentication",
+        "authorization",
+        "middleware",
+        "middlewares",
+        "route",
+        "routes",
+        "router",
+        "routing",
+        "firewall",
+        "guard",
+        "guards",
+        "rbac",
+        "acl",
+        "permission",
+        "permissions",
+        "jwt",
+        "session",
+        "sessions",
+        "oauth",
+        "oidc",
+        "csrf",
+        "cors",
+    }
 )
+CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
+SEGMENT_TOKEN_SPLIT_RE = re.compile(r"[._\-/]+")
+
+
+def is_core_security_path(rel_path: str) -> bool:
+    """Detect security/auth/routing paths by tokenizing path segments (with camelCase splitting).
+
+    Note: `lib/sessionStorage.ts` tokenizes to `session` + `storage` and intentionally returns True.
+    """
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    if not parts:
+        return False
+    # Strip final file extension only on the filename segment
+    last = parts[-1]
+    if "." in last and not last.startswith("."):
+        parts[-1] = last.rsplit(".", 1)[0]
+
+    tokens: set[str] = set()
+    for part in parts:
+        for sub in SEGMENT_TOKEN_SPLIT_RE.split(part):
+            if not sub:
+                continue
+            camel = CAMEL_SPLIT_RE.sub(r"\1 \2", sub)
+            for tok in camel.split():
+                tokens.add(tok.lower())
+    return bool(tokens & CORE_SECURITY_KEYWORDS)
 
 LINE_PREFIX_RE = re.compile(r"^\s*\d+\s*:\s*")
 DAST_COUNT_SUFFIX_RE = re.compile(r"\s*\(\+\d+\)$")
@@ -71,15 +121,48 @@ TRIAGE_JSON_BLOCK_RE = re.compile(
 )
 FINDING_ID_RANGE_RE = re.compile(r"F-(\d+)\s*(?:\.\.|–|-|à)\s*F?-?(\d+)", re.IGNORECASE)
 FINDING_ID_SINGLE_RE = re.compile(r"\bF-(\d+)\b", re.IGNORECASE)
+EXACT_SINGLE_ID_RE = re.compile(r"^F-(\d+)$", re.IGNORECASE)
+LLM_META_HEADER_RE = re.compile(r"<!--\s*sec-audit:\s*([^>]+?)\s*-->")
+MAX_MARKDOWN_RANGE_EXPANSION = 10
 MAX_HASH_FILE_BYTES = 2_000_000
+
+
+def extract_llm_output_meta(text: str) -> dict[str, str]:
+    """Parse `<!-- sec-audit: key=value ... -->` metadata header from an LLM output Markdown file."""
+    for line in text.splitlines()[:5]:
+        m = LLM_META_HEADER_RE.search(line)
+        if m:
+            meta: dict[str, str] = {}
+            for token in m.group(1).split():
+                if "=" in token:
+                    k, v = token.split("=", 1)
+                    meta[k.strip()] = v.strip()
+            return meta
+    return {}
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _today_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+def _today_utc() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def parse_iso_date(value: str) -> str:
+    """Validate strict ISO-8601 date YYYY-MM-DD (rejects e.g. '2026-2-1')."""
+    text = value.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise argparse.ArgumentTypeError(
+            f"Date d'expiration invalide : {value!r} (format ISO strict attendu : YYYY-MM-DD)."
+        )
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Date d'expiration invalide : {value!r} ({exc})."
+        ) from exc
+    return parsed.isoformat()
 
 
 def _sha256_file(path: Path) -> str | None:
@@ -269,60 +352,68 @@ def compute_fingerprint(finding: dict[str, Any]) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
+@contextmanager
+def _connect(db_path: Path) -> Iterator[sqlite3.Connection]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS runs (
-            run_id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            project TEXT NOT NULL,
-            git_commit TEXT,
-            scanners_json TEXT NOT NULL,
-            total_findings INTEGER NOT NULL DEFAULT 0,
-            new_count INTEGER NOT NULL DEFAULT 0,
-            open_count INTEGER NOT NULL DEFAULT 0,
-            reopened_count INTEGER NOT NULL DEFAULT 0,
-            recheck_count INTEGER NOT NULL DEFAULT 0,
-            fixed_count INTEGER NOT NULL DEFAULT 0,
-            suppressed_count INTEGER NOT NULL DEFAULT 0
-        );
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS runs (
+                run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                project TEXT NOT NULL,
+                git_commit TEXT,
+                scanners_json TEXT NOT NULL,
+                total_findings INTEGER NOT NULL DEFAULT 0,
+                new_count INTEGER NOT NULL DEFAULT 0,
+                open_count INTEGER NOT NULL DEFAULT 0,
+                reopened_count INTEGER NOT NULL DEFAULT 0,
+                recheck_count INTEGER NOT NULL DEFAULT 0,
+                fixed_count INTEGER NOT NULL DEFAULT 0,
+                suppressed_count INTEGER NOT NULL DEFAULT 0
+            );
 
-        CREATE TABLE IF NOT EXISTS file_hashes (
-            file_path TEXT PRIMARY KEY,
-            sha256 TEXT NOT NULL,
-            last_run_id INTEGER NOT NULL,
-            updated_at TEXT NOT NULL
-        );
+            CREATE TABLE IF NOT EXISTS file_hashes (
+                file_path TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL,
+                last_run_id INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
 
-        CREATE TABLE IF NOT EXISTS issues (
-            fingerprint TEXT PRIMARY KEY,
-            scanner TEXT NOT NULL,
-            category TEXT NOT NULL,
-            severity TEXT NOT NULL,
-            rule_id TEXT NOT NULL,
-            file TEXT NOT NULL,
-            line INTEGER,
-            message TEXT NOT NULL,
-            cwe_json TEXT NOT NULL,
-            snippet TEXT NOT NULL,
-            status TEXT NOT NULL,
-            triage_status TEXT,
-            triage_reason TEXT,
-            expires_at TEXT,
-            related_files_json TEXT NOT NULL,
-            related_hashes_json TEXT NOT NULL,
-            first_seen_run_id INTEGER NOT NULL,
-            last_seen_run_id INTEGER NOT NULL,
-            first_seen_at TEXT NOT NULL,
-            last_seen_at TEXT NOT NULL,
-            closed_at TEXT
-        );
-        """
-    )
-    return conn
+            CREATE TABLE IF NOT EXISTS issues (
+                fingerprint TEXT PRIMARY KEY,
+                scanner TEXT NOT NULL,
+                category TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                rule_id TEXT NOT NULL,
+                file TEXT NOT NULL,
+                line INTEGER,
+                message TEXT NOT NULL,
+                cwe_json TEXT NOT NULL,
+                snippet TEXT NOT NULL,
+                status TEXT NOT NULL,
+                triage_status TEXT,
+                triage_reason TEXT,
+                expires_at TEXT,
+                related_files_json TEXT NOT NULL,
+                related_hashes_json TEXT NOT NULL,
+                first_seen_run_id INTEGER NOT NULL,
+                last_seen_run_id INTEGER NOT NULL,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                closed_at TEXT
+            );
+            """
+        )
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _related_files_changed(
@@ -345,7 +436,13 @@ def _related_files_changed(
 def _is_expired(expires_at: str | None) -> bool:
     if not expires_at:
         return False
-    return str(expires_at).strip() < _today_utc()
+    text = str(expires_at).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return True
+    try:
+        return date.fromisoformat(text) < _today_utc()
+    except ValueError:
+        return True
 
 
 def export_state_json(conn: sqlite3.Connection, out_path: Path) -> Path:
@@ -415,7 +512,7 @@ def sync_findings_to_db(
                     changed_files.append(old_path)
             changed_files.sort()
 
-        core_security_changed = any(CORE_SECURITY_PATH_RE.search(p) for p in changed_files)
+        core_security_changed = any(is_core_security_path(p) for p in changed_files)
 
         cur = conn.execute(
             "INSERT INTO runs (created_at, project, git_commit, scanners_json, total_findings) VALUES (?, ?, ?, ?, ?)",
@@ -657,6 +754,12 @@ def set_issue_status(
     if status_up not in VALID_STATUSES:
         raise ValueError(f"Statut invalide : {status!r} (attendus : {', '.join(VALID_STATUSES)})")
 
+    if expires_at is not None:
+        try:
+            expires_at = parse_iso_date(expires_at)
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError(str(exc)) from exc
+
     if not db_path.is_file():
         raise FileNotFoundError(f"Base SQLite introuvable : {db_path}. Lancez d'abord un scan.")
 
@@ -722,16 +825,23 @@ def set_issue_status(
         return updated
 
 
-def _expand_finding_ids(raw_id_expr: str) -> list[str]:
-    """Expand expressions like 'F-001', 'F-009, F-010', or 'F-011..F-014' into ['F-001', ...]."""
+def _expand_finding_ids(raw_id_expr: str, max_range: int = MAX_MARKDOWN_RANGE_EXPANSION) -> list[str]:
+    """Expand Markdown table finding ID expressions (ranges capped at max_range items)."""
     ids: list[str] = []
     consumed = raw_id_expr
     for m in FINDING_ID_RANGE_RE.finditer(raw_id_expr):
         start, end = int(m.group(1)), int(m.group(2))
-        if 0 < start <= end and (end - start) <= 500:
-            width = max(3, len(m.group(1)))
-            for num in range(start, end + 1):
-                ids.append(f"F-{num:0{width}d}")
+        span = end - start + 1
+        if 0 < start <= end:
+            if span > max_range:
+                print(
+                    f"[WARN][db] Plage d'IDs trop large ignorée dans TRIAGE.md ({m.group(0)} : {span} éléments > max {max_range}).",
+                    file=sys.stderr,
+                )
+            else:
+                width = max(3, len(m.group(1)))
+                for num in range(start, end + 1):
+                    ids.append(f"F-{num:0{width}d}")
         consumed = consumed.replace(m.group(0), " ")
     for m in FINDING_ID_SINGLE_RE.finditer(consumed):
         num = int(m.group(1))
@@ -756,10 +866,14 @@ def _normalize_verdict(raw_verdict: str, action_required: bool | None = None) ->
 
 
 def parse_triage_markdown(triage_text: str) -> dict[str, dict[str, Any]]:
-    """Extract per-finding triage verdicts from TRIAGE.md (JSON block first, Markdown table fallback)."""
+    """Extract per-finding triage verdicts from TRIAGE.md.
+
+    Preferred: structured ```json sec-audit-triage``` block keyed by `fingerprint` (or single exact `F-NNN`,
+    never range expansion). Fallback: Markdown table rows (ranges capped at 10 items).
+    """
     entries: dict[str, dict[str, Any]] = {}
 
-    # 1. Preferred: structured ```json sec-audit-triage``` block
+    # 1. Preferred: structured ```json sec-audit-triage``` block (no range expansion: 1 entry = 1 finding)
     block_match = TRIAGE_JSON_BLOCK_RE.search(triage_text)
     if block_match:
         try:
@@ -768,9 +882,20 @@ def parse_triage_markdown(triage_text: str) -> dict[str, dict[str, Any]]:
                 for item in parsed:
                     if not isinstance(item, dict):
                         continue
-                    raw_id = str(item.get("id") or "")
-                    ids = _expand_finding_ids(raw_id)
-                    if not ids:
+                    fp = str(item.get("fingerprint") or "").strip()
+                    raw_id = str(item.get("id") or "").strip()
+                    key = ""
+                    if fp:
+                        key = fp
+                    elif EXACT_SINGLE_ID_RE.match(raw_id):
+                        num = int(EXACT_SINGLE_ID_RE.match(raw_id).group(1))  # type: ignore[union-attr]
+                        key = f"F-{num:03d}"
+                    else:
+                        if raw_id:
+                            print(
+                                f"[WARN][db] Entrée JSON sec-audit-triage ignorée (pas de fingerprint et ID non unitaire : {raw_id!r}).",
+                                file=sys.stderr,
+                            )
                         continue
                     raw_action = item.get("action_required")
                     verdict, action_req = _normalize_verdict(
@@ -783,15 +908,18 @@ def parse_triage_markdown(triage_text: str) -> dict[str, dict[str, Any]]:
                         for p in (item.get("related_files") or [])
                         if isinstance(p, str) and p.strip()
                     ]
-                    for fid in ids:
-                        entries[fid] = {
-                            "verdict": verdict,
-                            "action_required": action_req,
-                            "reason": reason,
-                            "related_files": rel_files,
-                        }
-                if entries:
-                    return entries
+                    raw_ev = item.get("evidence")
+                    evidence = raw_ev if isinstance(raw_ev, list) else []
+                    entries[key] = {
+                        "fingerprint": fp or None,
+                        "id": raw_id or None,
+                        "verdict": verdict,
+                        "action_required": action_req,
+                        "reason": reason,
+                        "related_files": rel_files,
+                        "evidence": evidence,
+                    }
+                return entries
         except json.JSONDecodeError:
             pass
 
@@ -803,7 +931,7 @@ def parse_triage_markdown(triage_text: str) -> dict[str, dict[str, Any]]:
         cells = [c.strip() for c in stripped.strip("|").split("|")]
         if len(cells) < 3 or all(set(c) <= {"-", ":", " "} for c in cells):
             continue
-        ids = _expand_finding_ids(cells[0])
+        ids = _expand_finding_ids(cells[0], max_range=MAX_MARKDOWN_RANGE_EXPANSION)
         if not ids:
             continue
         verdict_cell = ""
@@ -819,7 +947,6 @@ def parse_triage_markdown(triage_text: str) -> dict[str, dict[str, Any]]:
             continue
         verdict, action_req = _normalize_verdict(verdict_cell)
         reason = cells[-1].replace("**", "").strip() if cells[-1] != verdict_cell else ""
-        # Check if justification mentions purge/cleanup even when labeled FAUX POSITIF
         if verdict == "FAUX_POSITIF" and any(
             kw in (verdict_cell + " " + reason).lower()
             for kw in ("non atteignable", "purge", "lockfile", "requires-python", "package inutilis")
@@ -828,12 +955,67 @@ def parse_triage_markdown(triage_text: str) -> dict[str, dict[str, Any]]:
             action_req = True
         for fid in ids:
             entries[fid] = {
+                "fingerprint": None,
+                "id": fid,
                 "verdict": verdict,
                 "action_required": action_req,
                 "reason": reason[:300],
                 "related_files": [],
+                "evidence": [],
             }
     return entries
+
+
+def validate_triage_evidence(
+    evidence: Any,
+    src_dir: Path | None = None,
+) -> tuple[bool, str, list[str]]:
+    """Deterministically validate LLM triage evidence citations: [{"file": "...", "line": N}].
+
+    Every entry must reference a relative path without '..' inside src_dir with a line number in bounds.
+    """
+    if not isinstance(evidence, list) or not evidence:
+        return False, "champ evidence absent ou vide", []
+
+    verified_files: list[str] = []
+    src_root = src_dir.resolve() if src_dir is not None else None
+
+    for item in evidence:
+        if not isinstance(item, dict):
+            return False, "entrée evidence non structurée (objet attendu)", []
+        raw_file = item.get("file")
+        raw_line = item.get("line")
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            return False, "champ evidence.file manquant", []
+        if isinstance(raw_line, bool) or not isinstance(raw_line, int) or raw_line < 1:
+            return False, f"champ evidence.line invalide ({raw_line!r})", []
+
+        rel_str = raw_file.strip().replace("\\", "/")
+        if rel_str.startswith("/"):
+            return False, f"chemin absolu interdit dans evidence ({rel_str!r})", []
+        rel_path = Path(rel_str)
+        if ".." in rel_path.parts:
+            return False, f"traversée de répertoire interdite dans evidence ({rel_str!r})", []
+
+        if src_root is not None:
+            try:
+                candidate = (src_root / rel_path).resolve()
+            except OSError:
+                return False, f"chemin invalide ({rel_str!r})", []
+            if not candidate.is_relative_to(src_root):
+                return False, f"chemin hors du dépôt ({rel_str!r})", []
+            if not candidate.is_file():
+                return False, f"fichier introuvable ({rel_str!r})", []
+            try:
+                line_count = len(candidate.read_text(encoding="utf-8", errors="replace").splitlines())
+            except OSError:
+                return False, f"fichier illisible ({rel_str!r})", []
+            if raw_line > max(1, line_count):
+                return False, f"ligne {raw_line} hors bornes dans {rel_str!r} ({line_count} lignes)", []
+
+        verified_files.append(rel_str)
+
+    return True, "", list(dict.fromkeys(verified_files))
 
 
 def apply_triage_to_db(
@@ -846,11 +1028,21 @@ def apply_triage_to_db(
     """Apply Phase 2 TRIAGE.md verdicts into SQLite DB, issues-state.json, and findings-compact.json."""
     triage_path = out_dir / "TRIAGE.md"
     compact_path = out_dir / "findings-compact.json"
-    stats = {"applied": 0, "true_positive": 0, "hygiene_action": 0, "false_positive": 0, "to_confirm": 0, "skipped_human": 0}
+    stats = {
+        "applied": 0,
+        "true_positive": 0,
+        "hygiene_action": 0,
+        "false_positive": 0,
+        "to_confirm": 0,
+        "skipped_human": 0,
+        "stale": 0,
+    }
     if not triage_path.is_file() or not compact_path.is_file():
         return stats
 
-    triage_entries = parse_triage_markdown(triage_path.read_text(encoding="utf-8"))
+    triage_text = triage_path.read_text(encoding="utf-8")
+    triage_meta = extract_llm_output_meta(triage_text)
+    triage_entries = parse_triage_markdown(triage_text)
     if not triage_entries:
         return stats
 
@@ -864,6 +1056,28 @@ def apply_triage_to_db(
         )
 
     compact = json.loads(compact_path.read_text(encoding="utf-8"))
+    current_run_id = (compact.get("delta") or {}).get("run_id")
+
+    # Reject stale TRIAGE.md bound to a previous run_id
+    triage_run_id = triage_meta.get("run_id")
+    if current_run_id is not None and triage_run_id is not None:
+        if str(triage_run_id) != str(current_run_id):
+            print(
+                f"[WARN][db] TRIAGE.md périmé ignoré (run_id={triage_run_id} != run courant {current_run_id}).",
+                file=sys.stderr,
+            )
+            stats["stale"] = 1
+            return stats
+    elif current_run_id is not None and int(current_run_id) > 1 and triage_run_id is None:
+        has_fingerprints = any(e.get("fingerprint") for e in triage_entries.values())
+        if not has_fingerprints:
+            print(
+                f"[WARN][db] TRIAGE.md sans métadonnées de run_id ni fingerprint ignoré au run #{current_run_id} (risque de renumérotation F-NNN).",
+                file=sys.stderr,
+            )
+            stats["stale"] = 1
+            return stats
+
     findings: list[dict[str, Any]] = compact.get("findings") or []
     current_hashes = scan_file_hashes(src_dir, respect_gitignore=respect_gitignore)
     now = _utc_now()
@@ -872,7 +1086,13 @@ def apply_triage_to_db(
         for f in findings:
             fid = str(f.get("id") or "")
             fp = str(f.get("fingerprint") or "")
-            if not fid or fid not in triage_entries or not fp:
+            if not fp:
+                continue
+            # Prefer matching by stable fingerprint; fallback to ID only when entry has no fingerprint
+            t_info = triage_entries.get(fp)
+            if t_info is None and fid in triage_entries and not triage_entries[fid].get("fingerprint"):
+                t_info = triage_entries[fid]
+            if t_info is None:
                 continue
 
             row_obj = conn.execute("SELECT * FROM issues WHERE fingerprint = ?", (fp,)).fetchone()
@@ -885,33 +1105,51 @@ def apply_triage_to_db(
                 stats["skipped_human"] += 1
                 continue
 
-            t_info = triage_entries[fid]
             verdict = t_info["verdict"]
             action_req = bool(t_info["action_required"])
             reason = t_info["reason"] or row.get("triage_reason") or ""
+            evidence_items = t_info.get("evidence")
+            verified_ev_files: list[str] = []
+
+            # P0-3: require verifiable evidence on disk for FAUX_POSITIF and NON_ATTEIGNABLE
+            if verdict in ("FAUX_POSITIF", "NON_ATTEIGNABLE"):
+                ev_ok, ev_err, verified_ev_files = validate_triage_evidence(evidence_items, src_dir=src_dir)
+                if not ev_ok:
+                    print(
+                        f"[WARN][db] Verdict {verdict} sur {fid or fp} rétrogradé en A_CONFIRMER : {ev_err}",
+                        file=sys.stderr,
+                    )
+                    verdict = "A_CONFIRMER"
+                    action_req = True
+                    note = f"[Preuve evidence invalide : {ev_err} — rétrogradé À CONFIRMER]"
+                    reason = f"{reason} {note}".strip()
 
             if verdict == "FAUX_POSITIF" and not action_req:
+                # P0-3: LLM FP is only a suggestion; NEVER overwrite status to FALSE_POSITIVE.
+                # Only explicit human decisions (`sec-audit issues set ... --status FALSE_POSITIVE`) suppress an issue.
                 new_triage_status = "LLM_FALSE_POSITIVE"
-                new_status = "FALSE_POSITIVE"
+                new_status = "OPEN" if row["status"] == "NEEDS_RECHECK" else (row["status"] if row["status"] in ACTIVE_STATUSES else "OPEN")
                 stats["false_positive"] += 1
             elif verdict == "NON_ATTEIGNABLE" or (verdict == "FAUX_POSITIF" and action_req):
-                # Keep OPEN so purge/hygiene recommendation is NEVER hidden as a pure FP
+                # Keep active so purge/hygiene recommendation is NEVER hidden as a pure FP
                 new_triage_status = "LLM_HYGIENE_ACTION"
                 new_status = "OPEN" if row["status"] in ("NEW", "OPEN", "NEEDS_RECHECK") else row["status"]
                 stats["hygiene_action"] += 1
             elif verdict == "VRAI_POSITIF":
                 new_triage_status = "LLM_TRUE_POSITIVE"
-                new_status = row["status"] if row["status"] in ACTIVE_STATUSES else "OPEN"
+                # P0-8.1: NEEDS_RECHECK reconfirmed by LLM unblocks cleanly to OPEN
+                new_status = "OPEN" if row["status"] == "NEEDS_RECHECK" else (row["status"] if row["status"] in ACTIVE_STATUSES else "OPEN")
                 stats["true_positive"] += 1
             else:
                 new_triage_status = "LLM_TO_CONFIRM"
-                new_status = row["status"] if row["status"] in ACTIVE_STATUSES else "OPEN"
+                new_status = "OPEN" if row["status"] == "NEEDS_RECHECK" else (row["status"] if row["status"] in ACTIVE_STATUSES else "OPEN")
                 stats["to_confirm"] += 1
 
             rel_files = list(
                 dict.fromkeys(
                     json.loads(row.get("related_files_json") or "[]")
                     + list(t_info.get("related_files") or [])
+                    + verified_ev_files
                 )
             )
             saved_hashes = json.loads(row.get("related_hashes_json") or "{}")
@@ -971,7 +1209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_set.add_argument("--fingerprint", type=str, required=True, help="Fingerprint (or prefix) or F-NNN ID")
     p_set.add_argument("--status", type=str, required=True, choices=VALID_STATUSES)
     p_set.add_argument("--reason", type=str, default=None)
-    p_set.add_argument("--expires", type=str, default=None, help="Expiration date YYYY-MM-DD (for ACCEPTED_RISK)")
+    p_set.add_argument("--expires", type=parse_iso_date, default=None, help="Expiration date YYYY-MM-DD (for ACCEPTED_RISK)")
     p_set.add_argument("--related-file", action="append", default=[], help="Additional file in evidence chain")
     p_set.add_argument("--src-dir", type=Path, default=None)
     p_set.add_argument("--out-dir", type=Path, default=None)
