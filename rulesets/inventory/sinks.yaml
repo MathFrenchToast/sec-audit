@@ -1,0 +1,269 @@
+rules:
+  # 1. sql_raw
+  - id: sec-audit.inventory.sink.sql-raw-js
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "sink|sql_raw|$CALL"
+    metadata:
+      sec-audit-inventory: sink
+      kind: sql_raw
+    pattern-either:
+      - pattern: $DB.query($...ARGS)
+      - pattern: $DB.raw($...ARGS)
+      - pattern: $DB.execute($...ARGS)
+
+  - id: sec-audit.inventory.sink.sql-raw-py
+    languages: [python]
+    severity: INFO
+    message: "sink|sql_raw|execute"
+    metadata:
+      sec-audit-inventory: sink
+      kind: sql_raw
+    pattern-either:
+      - pattern: $CUR.execute($...ARGS)
+      - pattern: $MODEL.objects.raw($...ARGS)
+      - pattern: $OBJ.extra($...ARGS)
+
+  - id: sec-audit.inventory.sink.sql-raw-java
+    languages: [java]
+    severity: INFO
+    message: "sink|sql_raw|createQuery"
+    metadata:
+      sec-audit-inventory: sink
+      kind: sql_raw
+    pattern-either:
+      - pattern: $STMT.executeQuery($...ARGS)
+      - pattern: $EM.createNativeQuery($...ARGS)
+      - pattern: $JDBC.query($...ARGS)
+
+  # 2. os_exec
+  - id: sec-audit.inventory.sink.os-exec-js
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "sink|os_exec|exec"
+    metadata:
+      sec-audit-inventory: sink
+      kind: os_exec
+    pattern-either:
+      - pattern: child_process.exec($...ARGS)
+      - pattern: child_process.execSync($...ARGS)
+      - pattern: child_process.spawn($...ARGS)
+      - pattern: exec($...ARGS)
+      - pattern: execSync($...ARGS)
+
+  - id: sec-audit.inventory.sink.os-exec-py
+    languages: [python]
+    severity: INFO
+    message: "sink|os_exec|subprocess"
+    metadata:
+      sec-audit-inventory: sink
+      kind: os_exec
+    pattern-either:
+      - pattern: os.system($...ARGS)
+      - pattern: os.popen($...ARGS)
+      - pattern: subprocess.Popen($...ARGS)
+      - pattern: subprocess.run($...ARGS)
+      - pattern: subprocess.call($...ARGS)
+
+  - id: sec-audit.inventory.sink.os-exec-java
+    languages: [java]
+    severity: INFO
+    message: "sink|os_exec|Runtime.exec"
+    metadata:
+      sec-audit-inventory: sink
+      kind: os_exec
+    pattern-either:
+      - pattern: $R.exec($...ARGS)
+      - pattern: new ProcessBuilder($...ARGS)
+
+  # 3. eval
+  - id: sec-audit.inventory.sink.eval-js
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "sink|eval|eval"
+    metadata:
+      sec-audit-inventory: sink
+      kind: eval
+    pattern-either:
+      - pattern: eval($...ARGS)
+      - pattern: new Function($...ARGS)
+      - pattern: vm.runInContext($...ARGS)
+      - pattern: vm.runInNewContext($...ARGS)
+
+  - id: sec-audit.inventory.sink.eval-py
+    languages: [python]
+    severity: INFO
+    message: "sink|eval|eval"
+    metadata:
+      sec-audit-inventory: sink
+      kind: eval
+    pattern-either:
+      - pattern: eval($...ARGS)
+      - pattern: exec($...ARGS)
+
+  # 4. deserialize
+  - id: sec-audit.inventory.sink.deserialize-py
+    languages: [python]
+    severity: INFO
+    message: "sink|deserialize|loads"
+    metadata:
+      sec-audit-inventory: sink
+      kind: deserialize
+    pattern-either:
+      - pattern: pickle.loads($...ARGS)
+      - pattern: pickle.load($...ARGS)
+      - pattern: yaml.load($...ARGS)
+
+  - id: sec-audit.inventory.sink.deserialize-js
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "sink|deserialize|yaml.load"
+    metadata:
+      sec-audit-inventory: sink
+      kind: deserialize
+    pattern-either:
+      - pattern: yaml.load($...ARGS)
+      - pattern: serialize.unserialize($...ARGS)
+
+  - id: sec-audit.inventory.sink.deserialize-java
+    languages: [java]
+    severity: INFO
+    message: "sink|deserialize|readObject"
+    metadata:
+      sec-audit-inventory: sink
+      kind: deserialize
+    pattern: $OIS.readObject()
+
+  # 5. file_path
+  - id: sec-audit.inventory.sink.file-path-js
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "sink|file_path|fs"
+    metadata:
+      sec-audit-inventory: sink
+      kind: file_path
+    pattern-either:
+      - pattern: res.sendFile($...ARGS)
+      - pattern: fs.readFile($...ARGS)
+      - pattern: fs.readFileSync($...ARGS)
+      - pattern: fs.writeFile($...ARGS)
+      - pattern: fs.createWriteStream($...ARGS)
+
+  - id: sec-audit.inventory.sink.file-path-py
+    languages: [python]
+    severity: INFO
+    message: "sink|file_path|send_file"
+    metadata:
+      sec-audit-inventory: sink
+      kind: file_path
+    pattern-either:
+      - pattern: send_file($...ARGS)
+      - pattern: send_from_directory($...ARGS)
+      - pattern: tarfile.open($...ARGS)
+      - pattern: zipfile.ZipFile($...ARGS)
+
+  # 6. http_outbound
+  - id: sec-audit.inventory.sink.http-outbound-js
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "sink|http_outbound|fetch"
+    metadata:
+      sec-audit-inventory: sink
+      kind: http_outbound
+    pattern-either:
+      - pattern: fetch($...ARGS)
+      - pattern: axios.get($...ARGS)
+      - pattern: axios.post($...ARGS)
+      - pattern: axios($...ARGS)
+      - pattern: needle.get($...ARGS)
+      - pattern: got($...ARGS)
+
+  - id: sec-audit.inventory.sink.http-outbound-py
+    languages: [python]
+    severity: INFO
+    message: "sink|http_outbound|requests"
+    metadata:
+      sec-audit-inventory: sink
+      kind: http_outbound
+    pattern-either:
+      - pattern: requests.get($...ARGS)
+      - pattern: requests.post($...ARGS)
+      - pattern: requests.request($...ARGS)
+      - pattern: urllib.request.urlopen($...ARGS)
+      - pattern: httpx.get($...ARGS)
+
+  # 7. redirect
+  - id: sec-audit.inventory.sink.redirect-js
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "sink|redirect|res.redirect"
+    metadata:
+      sec-audit-inventory: sink
+      kind: redirect
+    pattern: $RES.redirect($...ARGS)
+
+  - id: sec-audit.inventory.sink.redirect-py
+    languages: [python]
+    severity: INFO
+    message: "sink|redirect|redirect"
+    metadata:
+      sec-audit-inventory: sink
+      kind: redirect
+    pattern-either:
+      - pattern: redirect($...ARGS)
+      - pattern: HttpResponseRedirect($...ARGS)
+      - pattern: RedirectResponse($...ARGS)
+
+  # 8. template_unescaped
+  - id: sec-audit.inventory.sink.template-unescaped-js
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "sink|template_unescaped|compile"
+    metadata:
+      sec-audit-inventory: sink
+      kind: template_unescaped
+    pattern-either:
+      - pattern: pug.compile($...ARGS)
+      - pattern: ejs.render($...ARGS)
+      - pattern: Handlebars.compile($...ARGS)
+
+  - id: sec-audit.inventory.sink.template-unescaped-py
+    languages: [python]
+    severity: INFO
+    message: "sink|template_unescaped|render_template_string"
+    metadata:
+      sec-audit-inventory: sink
+      kind: template_unescaped
+    pattern-either:
+      - pattern: render_template_string($...ARGS)
+      - pattern: Template($...ARGS).render($...ARGS2)
+
+  # 9. xml_parse
+  - id: sec-audit.inventory.sink.xml-parse
+    languages: [javascript, typescript, python, java]
+    severity: INFO
+    message: "sink|xml_parse|xml"
+    metadata:
+      sec-audit-inventory: sink
+      kind: xml_parse
+    pattern-either:
+      - pattern: XML_PARSE_NOENT
+      - pattern: xml.etree.ElementTree.fromstring($...ARGS)
+      - pattern: lxml.etree.fromstring($...ARGS)
+      - pattern: DocumentBuilderFactory.newInstance()
+
+  # 10. crypto_weak
+  - id: sec-audit.inventory.sink.crypto-weak
+    languages: [javascript, typescript, python, java]
+    severity: INFO
+    message: "sink|crypto_weak|hash"
+    metadata:
+      sec-audit-inventory: sink
+      kind: crypto_weak
+    pattern-either:
+      - pattern: crypto.createHash("md5")
+      - pattern: crypto.createHash("sha1")
+      - pattern: hashlib.md5($...ARGS)
+      - pattern: hashlib.sha1($...ARGS)
+      - pattern: MessageDigest.getInstance("MD5")
+      - pattern: MessageDigest.getInstance("SHA-1")

@@ -1,0 +1,54 @@
+{
+  "target": "nodegoat",
+  "commit": "c5cb68a7084e4ae7dcc60e6a98768720a81841e8",
+  "expected": [
+    {
+      "id": "ng-01",
+      "vuln_class": "code_injection",
+      "cwe": "CWE-94",
+      "file": "app/routes/contributions.js",
+      "line_range": [30, 37],
+      "notes": "Usage direct de eval(req.body.preTax / afterTax / roth) pour parser des entrées HTTP."
+    },
+    {
+      "id": "ng-02",
+      "vuln_class": "nosqli",
+      "cwe": "CWE-943",
+      "file": "app/data/allocations-dao.js",
+      "line_range": [70, 88],
+      "notes": "Opérateur MongoDB $where construit par interpolation de threshold dans allocationsCol.find()."
+    },
+    {
+      "id": "ng-03",
+      "vuln_class": "idor",
+      "cwe": "CWE-639",
+      "file": "app/routes/allocations.js",
+      "line_range": [15, 30],
+      "notes": "Accès aux allocations via req.params.userId sans vérifier l'utilisateur en session."
+    },
+    {
+      "id": "ng-04",
+      "vuln_class": "ssrf",
+      "cwe": "CWE-918",
+      "file": "app/routes/research.js",
+      "line_range": [12, 24],
+      "notes": "needle.get(req.query.url + req.query.symbol) sans validation d'hôte ni de schéma."
+    },
+    {
+      "id": "ng-05",
+      "vuln_class": "missing_authz",
+      "cwe": "CWE-285",
+      "file": "app/routes/benefits.js",
+      "line_range": [15, 50],
+      "notes": "Modification de date de début de bénéfices sans contrôle d'autorisation suffisant."
+    },
+    {
+      "id": "ng-06",
+      "vuln_class": "xss",
+      "cwe": "CWE-79",
+      "file": "app/routes/profile.js",
+      "line_range": [45, 95],
+      "notes": "Mise à jour et restitution du profil utilisateur avec champs non assainis (A3 XSS)."
+    }
+  ]
+}

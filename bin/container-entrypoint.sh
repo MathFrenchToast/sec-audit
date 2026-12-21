@@ -10,6 +10,7 @@ NO_GITIGNORE="${SEC_AUDIT_NO_GITIGNORE:-0}"
 TRIVY_SEVERITY="${SEC_AUDIT_TRIVY_SEVERITY:-HIGH,CRITICAL}"
 COMMUNITY_RULES="${SEC_AUDIT_COMMUNITY_RULES:-/opt/sec-audit/rules/community}"
 BUILTIN_CUSTOM_RULES="${SEC_AUDIT_BUILTIN_CUSTOM_RULES:-/opt/sec-audit/rules/custom}"
+INVENTORY_RULES="${SEC_AUDIT_INVENTORY_RULES:-/opt/sec-audit/rules/inventory}"
 EXTRA_CUSTOM_RULES="/custom-rules"
 
 # Default non-relevant directories and generated artifacts excluded from static scans
@@ -256,6 +257,31 @@ else
     echo "[2/4] Trivy ignoré (SEC_AUDIT_SKIP_TRIVY=1)."
 fi
 
+# Exclusions Opengrep partagées entre le scan SAST [3/4] et l'inventaire [3b/4]
+OPENGREP_EXCLUDE_ARGS=()
+for d in "${DEFAULT_SKIP_DIRS[@]}"; do
+    OPENGREP_EXCLUDE_ARGS+=(--exclude "${d}")
+done
+for f in "${DEFAULT_SKIP_FILES[@]}"; do
+    OPENGREP_EXCLUDE_ARGS+=(--exclude "${f}")
+done
+if [ "${NO_GITIGNORE}" = "1" ]; then
+    OPENGREP_EXCLUDE_ARGS+=(--no-git-ignore)
+    for ex in "${EXTRA_EXCLUDES[@]}"; do
+        OPENGREP_EXCLUDE_ARGS+=(--exclude "${ex%/}")
+    done
+elif [ "${IS_VALID_GIT}" = "1" ]; then
+    # Native gitignore (including nested .gitignore and submodules via GIT_ENV) + .sec-auditignore
+    for ex in "${EXTRA_EXCLUDES[@]}"; do
+        OPENGREP_EXCLUDE_ARGS+=(--exclude "${ex%/}")
+    done
+else
+    # Non-Git directory: apply both .gitignore and .sec-auditignore via --exclude
+    for ex in "${ALL_CUSTOM_EXCLUDES[@]}"; do
+        OPENGREP_EXCLUDE_ARGS+=(--exclude "${ex%/}")
+    done
+fi
+
 # 3. SAST hors ligne multi-langages (Opengrep + opengrep-rules + custom)
 rm -f "${OUT_DIR}/opengrep.sarif"
 if [ "${SEC_AUDIT_SKIP_OPENGREP:-0}" != "1" ]; then
@@ -269,30 +295,6 @@ if [ "${SEC_AUDIT_SKIP_OPENGREP:-0}" != "1" ]; then
     fi
     if [ -d "${EXTRA_CUSTOM_RULES}" ] && [ -n "$(find "${EXTRA_CUSTOM_RULES}" -maxdepth 3 \( -name '*.yaml' -o -name '*.yml' \) 2>/dev/null)" ]; then
         OPENGREP_CONFIG_ARGS+=(--config "${EXTRA_CUSTOM_RULES}")
-    fi
-
-    OPENGREP_EXCLUDE_ARGS=()
-    for d in "${DEFAULT_SKIP_DIRS[@]}"; do
-        OPENGREP_EXCLUDE_ARGS+=(--exclude "${d}")
-    done
-    for f in "${DEFAULT_SKIP_FILES[@]}"; do
-        OPENGREP_EXCLUDE_ARGS+=(--exclude "${f}")
-    done
-    if [ "${NO_GITIGNORE}" = "1" ]; then
-        OPENGREP_EXCLUDE_ARGS+=(--no-git-ignore)
-        for ex in "${EXTRA_EXCLUDES[@]}"; do
-            OPENGREP_EXCLUDE_ARGS+=(--exclude "${ex%/}")
-        done
-    elif [ "${IS_VALID_GIT}" = "1" ]; then
-        # Native gitignore (including nested .gitignore and submodules via GIT_ENV) + .sec-auditignore
-        for ex in "${EXTRA_EXCLUDES[@]}"; do
-            OPENGREP_EXCLUDE_ARGS+=(--exclude "${ex%/}")
-        done
-    else
-        # Non-Git directory: apply both .gitignore and .sec-auditignore via --exclude
-        for ex in "${ALL_CUSTOM_EXCLUDES[@]}"; do
-            OPENGREP_EXCLUDE_ARGS+=(--exclude "${ex%/}")
-        done
     fi
 
     OPENGREP_TAINT_ARGS=(--taint-intrafile)
@@ -327,6 +329,56 @@ else
     echo "[3/4] Opengrep ignoré (SEC_AUDIT_SKIP_OPENGREP=1)."
 fi
 
+# 3b. Cartographie déterministe de surface d'attaque (D2 -> surface.json)
+rm -f "${OUT_DIR}/surface.json" /tmp/sec-audit-inventory.json
+INV_STATUS="skipped"; INV_RC=""; INV_DUR=0
+if [ "${SEC_AUDIT_SKIP_INVENTORY:-0}" != "1" ]; then
+    echo "[3b/4] Cartographie déterministe de la surface d'attaque (auto-détection stack -> surface.json)..."
+    INV_START="$(date +%s)"
+    SURFACE_EXTRA_FLAGS=()
+    if [ "${NO_GITIGNORE}" = "1" ]; then
+        SURFACE_EXTRA_FLAGS+=(--no-gitignore)
+    fi
+    INV_CONFIG_ARGS=()
+    if [ -d "${INVENTORY_RULES}" ]; then
+        while IFS= read -r rule_file; do
+            if [ -n "${rule_file}" ] && [ -f "${rule_file}" ]; then
+                INV_CONFIG_ARGS+=(--config "${rule_file}")
+            fi
+        done < <(python3 -m sec_audit.surface --detect-only \
+            --src-dir "${SRC_DIR}" \
+            --inventory-rules-dir "${INVENTORY_RULES}" \
+            "${SURFACE_EXTRA_FLAGS[@]}" || true)
+    fi
+
+    INV_RC=0
+    if [ "${#INV_CONFIG_ARGS[@]}" -gt 0 ]; then
+        "${GIT_ENV[@]}" opengrep scan \
+            "${INV_CONFIG_ARGS[@]}" \
+            --json \
+            --output="/tmp/sec-audit-inventory.json" \
+            --quiet \
+            "${OPENGREP_EXCLUDE_ARGS[@]}" \
+            "${SRC_DIR}" || INV_RC=$?
+    fi
+
+    python3 -m sec_audit.surface \
+        --src-dir "${SRC_DIR}" \
+        --inventory-json "/tmp/sec-audit-inventory.json" \
+        --out-dir "${OUT_DIR}" \
+        --community-rules-dir "${COMMUNITY_RULES}" \
+        "${SURFACE_EXTRA_FLAGS[@]}" || INV_RC=$?
+
+    rm -f /tmp/sec-audit-inventory.json
+    INV_DUR="$(($(date +%s) - INV_START))"
+    if [ "${INV_RC}" -eq 0 ]; then
+        INV_STATUS="ok"
+    else
+        INV_STATUS="error"
+        echo "[WARN] L'inventaire de surface a retourné un code non nul (${INV_RC})." >&2
+    fi
+fi
+
 # Écriture du manifeste d'exécution déterministe (/out/scan-manifest.json, P0-2)
 SEC_AUDIT_MANIFEST_OUT="${OUT_DIR}/scan-manifest.json" \
 SEC_AUDIT_PROJECT_NAME="${PROJECT_NAME}" \
@@ -346,6 +398,9 @@ SEC_AUDIT_OG_STATUS="${OG_STATUS}" \
 SEC_AUDIT_OG_RC="${OG_RC}" \
 SEC_AUDIT_OG_DUR="${OG_DUR}" \
 SEC_AUDIT_OG_VER="${OG_VERSION}" \
+SEC_AUDIT_INV_STATUS="${INV_STATUS}" \
+SEC_AUDIT_INV_RC="${INV_RC}" \
+SEC_AUDIT_INV_DUR="${INV_DUR}" \
 SEC_AUDIT_RULES_REF="${OPENGREP_RULES_REF:-unknown}" \
 SEC_AUDIT_TRIVY_DIGEST="${TRIVY_IMAGE_REF:-}" \
 SEC_AUDIT_GITLEAKS_DIGEST="${GITLEAKS_IMAGE_REF:-}" \
@@ -384,6 +439,11 @@ manifest = {
         "default_files": _to_list(os.environ.get("SEC_AUDIT_DEFAULT_FILES", "")),
         "gitignore": _to_list(os.environ.get("SEC_AUDIT_GITIGNORE_EXCLUDES", "")),
         "sec_auditignore": _to_list(os.environ.get("SEC_AUDIT_EXTRA_EXCLUDES", "")),
+    },
+    "inventory": {
+        "status": os.environ.get("SEC_AUDIT_INV_STATUS", "skipped"),
+        "exit_code": _to_int(os.environ.get("SEC_AUDIT_INV_RC", "")),
+        "duration_s": _to_int(os.environ.get("SEC_AUDIT_INV_DUR", "0")) or 0,
     },
     "scanners": {
         "gitleaks": {
@@ -435,6 +495,7 @@ echo " Livrables :"
 echo "  - Rapport HTML : ${OUT_DIR}/audit-report.html"
 echo "  - Synthèse MD  : ${OUT_DIR}/SUMMARY.md"
 echo "  - Input LLM    : ${OUT_DIR}/findings-compact.json"
+echo "  - Surface      : ${OUT_DIR}/surface.json"
 echo "  - Manifeste    : ${OUT_DIR}/scan-manifest.json"
 echo "  - SBOM CRA     : ${OUT_DIR}/sbom.cdx.json"
 echo "  - SARIF bruts  : ${OUT_DIR}/{gitleaks,trivy,opengrep}.sarif"

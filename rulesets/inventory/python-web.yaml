@@ -1,0 +1,94 @@
+rules:
+  - id: sec-audit.inventory.fastapi.endpoint
+    languages: [python]
+    severity: INFO
+    message: "endpoint|fastapi|$METHOD|$PATH|$HANDLER"
+    metadata:
+      sec-audit-inventory: endpoint
+      framework: fastapi
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @$APP.$METHOD($PATH, ...)
+              async def $HANDLER(...):
+                ...
+          - pattern: |
+              @$APP.$METHOD($PATH, ...)
+              def $HANDLER(...):
+                ...
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: "^(get|post|put|patch|delete|api_route)$"
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "^['\"]/"
+
+  - id: sec-audit.inventory.flask.endpoint
+    languages: [python]
+    severity: INFO
+    message: "endpoint|flask|ALL|$PATH|$HANDLER"
+    metadata:
+      sec-audit-inventory: endpoint
+      framework: flask
+    patterns:
+      - pattern: |
+          @$APP.route($PATH, ...)
+          def $HANDLER(...):
+            ...
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "^['\"]/"
+
+  - id: sec-audit.inventory.django.url-endpoint
+    languages: [python]
+    severity: INFO
+    message: "endpoint|django|ALL|$PATH|$HANDLER"
+    metadata:
+      sec-audit-inventory: endpoint
+      framework: django
+    patterns:
+      - pattern-either:
+          - pattern: path($PATH, $HANDLER, ...)
+          - pattern: re_path($PATH, $HANDLER, ...)
+          - pattern: url($PATH, $HANDLER, ...)
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "^r?['\"]"
+
+  - id: sec-audit.inventory.python.auth-decorator
+    languages: [python]
+    severity: INFO
+    message: "auth_decorator|python|$DEC"
+    metadata:
+      sec-audit-inventory: auth_decorator
+      framework: python
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @$DEC
+              def $HANDLER(...):
+                ...
+          - pattern: |
+              @$DEC(...)
+              def $HANDLER(...):
+                ...
+      - metavariable-regex:
+          metavariable: $DEC
+          regex: "(?i)(login_required|permission_required|jwt_required|auth_required|require_auth|permissions)"
+
+  - id: sec-audit.inventory.python.entrypoint-other
+    languages: [python]
+    severity: INFO
+    message: "entrypoint_other|task_worker|$HANDLER"
+    metadata:
+      sec-audit-inventory: entrypoint_other
+      kind: message_consumer
+    pattern-either:
+      - pattern: |
+          @$APP.task(...)
+          def $HANDLER(...):
+            ...
+      - pattern: |
+          @shared_task(...)
+          def $HANDLER(...):
+            ...

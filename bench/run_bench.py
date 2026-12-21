@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Detection benchmark runner for sec-audit (D0, pure Python stdlib).
+
+Clones pinned targets read-only into a temporary/cache directory (NEVER executes target code),
+runs sec-audit in --phase1-only or --full mode, scores against bench/ground_truth/, and
+appends structured results to bench/RESULTS.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+BENCH_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BENCH_DIR.parent
+sys.path.insert(0, str(BENCH_DIR))
+import score  # noqa: E402
+
+
+def _git_head_short() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
+def clone_pinned_target(repo_url: str, commit: str, dst: Path) -> Path:
+    """Shallow-clone a target repository at an exact pinned commit SHA (never executed)."""
+    if (dst / ".git").is_dir():
+        try:
+            head = subprocess.check_output(
+                ["git", "-C", str(dst), "rev-parse", "HEAD"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            if head == commit:
+                return dst
+        except Exception:
+            pass
+        shutil.rmtree(dst, ignore_errors=True)
+
+    dst.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(dst), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(dst), "remote", "add", "origin", repo_url], check=True)
+    subprocess.run(["git", "-C", str(dst), "fetch", "--depth", "1", "origin", commit], check=True)
+    subprocess.run(["git", "-C", str(dst), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+    return dst
+
+
+def run_sec_audit_on_target(
+    target_dir: Path,
+    out_dir: Path,
+    *,
+    mode: str,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
+    llm_timeout: str = "15m",
+    offline: bool = True,
+) -> dict[str, Any]:
+    """Invoke bin/sec-audit against target_dir with output isolated in out_dir."""
+    sec_audit_bin = REPO_ROOT / "bin" / "sec-audit"
+    cmd = [str(sec_audit_bin), "--out", str(out_dir), "--allow-scanner-failure"]
+    if offline:
+        cmd.append("--offline")
+    if mode == "full" and llm_provider:
+        cmd.extend(["--llm", llm_provider, "--llm-timeout", llm_timeout])
+        if llm_model:
+            cmd.extend(["--llm-model", llm_model])
+    cmd.append(str(target_dir))
+
+    t0 = time.monotonic()
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    elapsed = round(time.monotonic() - t0, 1)
+
+    manifest: dict[str, Any] = {}
+    manifest_path = out_dir / "scan-manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    llm_metrics: dict[str, Any] = {}
+    metrics_path = out_dir / "llm-metrics.json"
+    if metrics_path.is_file():
+        try:
+            llm_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return {
+        "exit_code": res.returncode,
+        "duration_s": elapsed,
+        "manifest": manifest,
+        "llm_metrics": llm_metrics,
+        "stderr_tail": (res.stderr or "")[-600:],
+    }
+
+
+def format_results_markdown(
+    *,
+    commit_sha: str,
+    mode: str,
+    rows: list[dict[str, Any]],
+    note: str = "",
+) -> str:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        f"## Run {now} — commit `{commit_sha}` (`{mode}`)",
+        "",
+    ]
+    if note:
+        lines.extend([f"_{note}_", ""])
+
+    lines.extend(
+        [
+            "| Cible | Rappel | Précision (code) | Findings affichés | Durée totale | Coût LLM | Détail par classe (rappel) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
+        ]
+    )
+    tot_hit = 0
+    tot_exp = 0
+    tot_tp = 0
+    tot_code = 0
+    tot_disp = 0
+    tot_dur = 0.0
+
+    for r in rows:
+        sc = r["score"]
+        run = r["run"]
+        tot_hit += sc["expected_matched"]
+        tot_exp += sc["expected_total"]
+        tot_tp += sc["tp_code_findings"]
+        tot_code += sc["code_findings_total"]
+        tot_disp += sc["displayed_total"]
+        tot_dur += run["duration_s"]
+
+        cost = (run.get("llm_metrics") or {}).get("totals", {}).get("cost_usd")
+        tokens = (run.get("llm_metrics") or {}).get("totals", {}).get("total_tokens")
+        if cost is not None:
+            cost_str = f"${cost:.3f}"
+        elif tokens:
+            cost_str = f"{tokens:,} tok".replace(",", " ")
+        else:
+            cost_str = "0 (Phase 1)"
+
+        cls_parts = [
+            f"`{c}` {v['matched']}/{v['total']}"
+            for c, v in sc["recall_by_class"].items()
+        ]
+        lines.append(
+            f"| `{sc['target']}` | **{sc['expected_matched']}/{sc['expected_total']}** ({sc['recall']*100:.1f}%) "
+            f"| {sc['precision']*100:.1f}% ({sc['tp_code_findings']}/{sc['code_findings_total']}) "
+            f"| {sc['displayed_total']} | {run['duration_s']:.1f}s | {cost_str} | {', '.join(cls_parts)} |"
+        )
+
+    glob_rec = (tot_hit / tot_exp * 100.0) if tot_exp else 0.0
+    glob_prec = (tot_tp / tot_code * 100.0) if tot_code else 0.0
+    lines.append(
+        f"| **TOTAL** | **{tot_hit}/{tot_exp}** ({glob_rec:.1f}%) "
+        f"| **{glob_prec:.1f}%** ({tot_tp}/{tot_code}) | {tot_disp} | {tot_dur:.1f}s | — | — |"
+    )
+    lines.append("")
+
+    # Per-target missed expectations (high signal for prioritizing D2..D6)
+    lines.append("### Failles manquées (baseline)")
+    lines.append("")
+    for r in rows:
+        sc = r["score"]
+        missed = sc.get("missed") or []
+        if not missed:
+            lines.append(f"- **`{sc['target']}`** : aucune faille manquée.")
+        else:
+            items = ", ".join(f"`{m['expected_id']}` ({m['vuln_class']}, `{m['file']}`)" for m in missed)
+            lines.append(f"- **`{sc['target']}`** ({len(missed)} manquées) : {items}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run sec-audit detection benchmark (D0)")
+    mode_grp = parser.add_mutually_exclusive_group()
+    mode_grp.add_argument("--phase1-only", action="store_true", help="Phase 1 déterministe uniquement (0 token)")
+    mode_grp.add_argument("--full", action="store_true", help="Phase 1 + phases LLM")
+    parser.add_argument("--targets", type=str, default=None, help="Noms de cibles séparés par des virgules (défaut: cibles actives)")
+    parser.add_argument("--llm", type=str, default="auto", help="Provider LLM pour --full (défaut: auto)")
+    parser.add_argument("--llm-model", type=str, default=None, help="Modèle LLM optionnel")
+    parser.add_argument("--llm-timeout", type=str, default="15m", help="Timeout par phase LLM")
+    parser.add_argument("--cache-dir", type=Path, default=None, help="Dossier de cache temporaire pour les clones (jamais exécutés)")
+    parser.add_argument("--append-results", action="store_true", help="Ajoute le tableau à bench/RESULTS.md")
+    parser.add_argument("--note", type=str, default="", help="Note libre ajoutée à l'entrée RESULTS.md")
+    args = parser.parse_args(argv)
+
+    mode = "full" if args.full else "phase1-only"
+    targets_cfg = json.loads((BENCH_DIR / "targets.json").read_text(encoding="utf-8"))
+    all_targets = targets_cfg.get("targets") or []
+
+    if args.targets:
+        wanted = {t.strip() for t in args.targets.split(",") if t.strip()}
+        selected = [t for t in all_targets if t["name"] in wanted]
+    else:
+        selected = [t for t in all_targets if t.get("enabled_default")]
+
+    if not selected:
+        print("Erreur : aucune cible sélectionnée.", file=sys.stderr)
+        return 2
+
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="sec-audit-bench-") if args.cache_dir is None else None
+    work_root = Path(tmp_ctx.name) if tmp_ctx is not None else args.cache_dir
+    assert work_root is not None
+    work_root.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict[str, Any]] = []
+    try:
+        for t in selected:
+            name = t["name"]
+            gt_rel = t.get("ground_truth")
+            if not gt_rel:
+                print(f"[bench] Cible '{name}' sans ground_truth JSON direct — ignorée.")
+                continue
+            gt_path = BENCH_DIR / gt_rel
+            gt_data = json.loads(gt_path.read_text(encoding="utf-8"))
+
+            print(f"[bench] Préparation de '{name}' @ {t['commit'][:10]}...")
+            clone_dir = clone_pinned_target(t["repo"], t["commit"], work_root / "repos" / name)
+            out_dir = work_root / "outputs" / f"{name}-{mode}"
+            if out_dir.exists():
+                shutil.rmtree(out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            print(f"[bench] Exécution sec-audit ({mode}) sur '{name}'...")
+            run_info = run_sec_audit_on_target(
+                clone_dir,
+                out_dir,
+                mode=mode,
+                llm_provider=args.llm if mode == "full" else None,
+                llm_model=args.llm_model,
+                llm_timeout=args.llm_timeout,
+            )
+            compact_path = out_dir / "findings-compact.json"
+            findings = []
+            if compact_path.is_file():
+                findings = json.loads(compact_path.read_text(encoding="utf-8")).get("findings") or []
+
+            sc = score.score_findings(findings, gt_data)
+            print(
+                f"[bench] {name}: rappel={sc['expected_matched']}/{sc['expected_total']} ({sc['recall']*100:.1f}%) "
+                f"| précision(code)={sc['precision']*100:.1f}% ({sc['tp_code_findings']}/{sc['code_findings_total']}) "
+                f"| affichés={sc['displayed_total']} | durée={run_info['duration_s']}s"
+            )
+            rows.append({"target": t, "run": run_info, "score": sc})
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+    md_block = format_results_markdown(
+        commit_sha=_git_head_short(),
+        mode=mode,
+        rows=rows,
+        note=args.note,
+    )
+    print("\n" + md_block)
+
+    if args.append_results:
+        results_file = BENCH_DIR / "RESULTS.md"
+        if not results_file.is_file():
+            header = "# Historique des mesures — Banc de détection `sec-audit` (D0)\n\n"
+            results_file.write_text(header + md_block, encoding="utf-8")
+        else:
+            existing = results_file.read_text(encoding="utf-8").rstrip() + "\n\n---\n\n"
+            results_file.write_text(existing + md_block, encoding="utf-8")
+        print(f"[bench] Résultats ajoutés dans {results_file}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

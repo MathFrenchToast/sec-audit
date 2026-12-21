@@ -109,6 +109,7 @@ RUN set -eux; \
 WORKDIR /opt/sec-audit
 COPY src/ /opt/sec-audit/src/
 COPY rulesets/custom/ /opt/sec-audit/rules/custom/
+COPY rulesets/inventory/ /opt/sec-audit/rules/inventory/
 COPY bin/container-entrypoint.sh /opt/sec-audit/bin/container-entrypoint.sh
 RUN chmod +x /opt/sec-audit/bin/container-entrypoint.sh
 

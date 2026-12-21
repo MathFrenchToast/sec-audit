@@ -60,3 +60,22 @@ Fournir un outil d'audit de sécurité applicative **clé en main**, exécutable
   - P0-3 : `LLM_FALSE_POSITIVE` conservé actif (suggestion), validation déterministe de `evidence`, règle custom `prompt-injection-comments.yaml` (CWE-1427).
   - P0-4 : durcissement `claude` (`--restricted`, `--strict-mcp-config`, `--settings`, `--add-dir`), liste blanche `agy` + refus `read_file` secrets, retrait d'`opencode` de `--llm auto`.
   - P0-6 : épinglage `@sha256:` de toutes les images Docker (`trivy`, `gitleaks`, `python`, `zaproxy`), vérification `sha256sum -c` sur Opengrep `v2.2.0` et SHA de commit `opengrep-rules`.
+- [x] **13. Jalon J0 : Prérequis sécurité Lot 1 (`L1-1` & `L1-5`)**
+  - Enregistrement du brief d'orientation détection dans `doc/brief-detection.md`.
+  - `L1-1` : durcissement de la liste blanche `agy` (retrait de `cat`/`head`/`tail`/`find`, correction regex sans `\b` devant `-` pour bloquer `-delete`/`-exec`/`-fprint`, `rg --pre`, `git --output`/`-c`, redirections/subshells et fichiers sensibles en argument shell).
+  - `L1-5` : élargissement de `redact_snippet()` (`DB_PASSWORD`, `dbPassword`, clés JSON, `Bearer`/`Basic`, valeurs `.env` sans quotes) avec tests TDD dans `tests/test_j0.py`.
+- [x] **14. Jalon J1 : Banc de mesure de la détection (`D0` — `bench/`)**
+  - Création de `bench/` (`targets.json`, `ground_truth/{juice-shop,crapi,nodegoat}.json`, `score.py`, `run_bench.py`, `README.md` avec proposition de 12 avis GHSA) + tests unitaires `tests/test_bench.py`.
+  - Ligne de base Phase 1 mesurée sur `a7fe24e` dans `bench/RESULTS.md`.
+- [x] **15. Jalon J2 : Architecture de détection & suivi différentiel (`D1` — ADR-013 Accepté)**
+  - Rédaction et validation de l'**ADR-013** (`Accepté`) dans `doc/adr.md` : auto-détection de stack par contenu du dépôt, contrats JSON versionnés (`surface.json`, `candidates.json`, verdicts/traces, `coverage.json`), parallélisme + cache SQLite différentiel, règles Opengrep + Python stdlib pur, résumé exécutif ≤ 10 lignes en Phase 3.
+- [x] **16. Jalon J3 : Cartographie déterministe (`D2` — `surface.json` & auto-détection stack)**
+  - Création des rulesets `rulesets/inventory/{express-nestjs,python-web,java-spring,sinks}.yaml` (37 règles validées par Opengrep `2.2.0`).
+  - Création de `src/sec_audit/surface.py` : auto-détection des langages (façon GitHub Linguist) + frameworks par manifestes, sélection dynamique des rulesets d'inventaire, génération de `surface.json` avec IDs stables sans numéro de ligne (`ep-…`, `sk-…`), `auth` (`present`/`absent`/`unknown`) et `id_params`.
+  - Intégration dans `Dockerfile`, `bin/container-entrypoint.sh` (`[3b/4]` + `scan-manifest.json`) et `src/sec_audit/issue_db.py` (`core_security_changed` basé sur `surface.json`).
+  - Fixtures (`tests/fixtures/inventory/{express,python-web,java-spring}`), tests TDD (`tests/test_d2_surface.py`), comptage Juice Shop (`111/111 = 100 %`, `4 s`) et run du banc `bench/RESULTS.md`.
+- [ ] **17. Jalons J4 à J7 (`D3` à `D7`)**
+  - J4 (`D3` + `D4`) : séparation `detect`/`candidate` + vérification LLM parallèle avec trace vérifiée, sévérité en contexte et cache SQLite.
+  - J5 (`D5`) : revue logique métier guidée par `surface.json` + résumé exécutif ≤ 10 lignes.
+  - J6 (`D7`) : nouveau rapport orienté détection avec carte de couverture obligatoire.
+  - J7 (`D6.1`–`D6.4`) : nouvelles détections haute valeur (CI/CD, supply chain dépôt, reachability SCA déterministe, misconfigs framework).

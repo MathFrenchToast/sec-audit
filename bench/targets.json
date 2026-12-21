@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "targets": [
+    {
+      "name": "juice-shop",
+      "repo": "https://github.com/juice-shop/juice-shop.git",
+      "commit": "2ce4a9b3f6eabb27affe2cdb80cee71958142ac2",
+      "type": "vulnerable-app",
+      "languages": ["typescript", "javascript"],
+      "license": "MIT",
+      "approx_size_kb": 323030,
+      "ground_truth": "ground_truth/juice-shop.json",
+      "enabled_default": true,
+      "notes": "OWASP Juice Shop (JS/TS Express + Sequelize + Angular) ; vérités terrain vérifiées directement sur routes/ et lib/."
+    },
+    {
+      "name": "crapi",
+      "repo": "https://github.com/OWASP/crAPI.git",
+      "commit": "4f7d4cb8cb65c94a471f1c55af6a134a15e81564",
+      "type": "vulnerable-app",
+      "languages": ["java", "python", "go"],
+      "license": "Apache-2.0",
+      "approx_size_kb": 9528,
+      "ground_truth": "ground_truth/crapi.json",
+      "enabled_default": true,
+      "notes": "OWASP crAPI (API multi-services : BOLA/IDOR, SSRF, Command Injection, NoSQLi)."
+    },
+    {
+      "name": "nodegoat",
+      "repo": "https://github.com/OWASP/NodeGoat.git",
+      "commit": "c5cb68a7084e4ae7dcc60e6a98768720a81841e8",
+      "type": "vulnerable-app",
+      "languages": ["javascript"],
+      "license": "Apache-2.0",
+      "approx_size_kb": 9227,
+      "ground_truth": "ground_truth/nodegoat.json",
+      "enabled_default": true,
+      "notes": "OWASP NodeGoat (Express + MongoDB : eval/RCE, NoSQLi $where, IDOR, SSRF)."
+    },
+    {
+      "name": "owasp-benchmark-java",
+      "repo": "https://github.com/OWASP-Benchmark/BenchmarkJava.git",
+      "commit": "86d670ff5ef683a73ba81926c7ba69412e77d364",
+      "type": "sast-precision",
+      "languages": ["java"],
+      "license": "GPL-2.0",
+      "approx_size_kb": 76448,
+      "ground_truth": null,
+      "enabled_default": false,
+      "notes": "OWASP Benchmark Java (précision SAST uniquement ; licence GPL-2.0, jamais vendored, cloné à la demande via expectedresults CSV)."
+    }
+  ]
+}

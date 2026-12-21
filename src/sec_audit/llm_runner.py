@@ -41,14 +41,10 @@ AGY_ALLOWED_COMMANDS = (
     "command(rg)",
     "command(grep)",
     "command(ls)",
-    "command(cat)",
-    "command(head)",
-    "command(tail)",
     "command(wc)",
     "command(git ls-files)",
     "command(git log)",
     "command(git show)",
-    "command(find)",
 )
 
 AGY_DENIED_RULES = (
@@ -68,9 +64,20 @@ AGY_DENIED_RULES = (
     "read_file(**/.npmrc)",
     "read_file(**/.pypirc)",
     "read_file(**/.netrc)",
-    # Defense-in-depth command denies (on top of explicit allowlist)
-    "command(regex:.*\\b-delete\\b.*)",
-    "command(regex:.*\\b-exec\\b.*)",
+    # L1-1: deny raw file readers & find (use read_file / rg --files / git ls-files instead)
+    "command(cat)",
+    "command(head)",
+    "command(tail)",
+    "command(find)",
+    # L1-1: full-line RE2-compatible regex denies (no \b before '-', blocks flags & secret file args)
+    "command(regex:.*(?:^|\\s)-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(?:\\s|$|=).*)",
+    "command(regex:.*(?:^|\\s)--pre(?:-glob)?(?:\\s|$|=).*)",
+    "command(regex:.*(?:^|\\s)git\\s+.*(?:-c(?:\\s|$)|--config-env(?:\\s|$|=)|--output(?:\\s|$|=)|--ext-diff(?:\\s|$)|--textconv(?:\\s|$)).*)",
+    "command(regex:.*[><].*)",
+    "command(regex:.*\\$\\(.*)",
+    "command(regex:.*`.*)",
+    "command(regex:(?i).*(?:^|[\\s/'\"=])(?:\\.env(?:\\.[^\\s/'\"=]*)?|[^\\s/'\"]+\\.(?:pem|key|tfstate(?:\\.[^\\s/'\"=]*)?)|id_rsa[^\\s/'\"=]*|\\.npmrc|\\.pypirc|\\.netrc)(?:$|[\\s'\"=:,]).*)",
+    # Defense-in-depth command denies
     "command(rm)",
     "command(mv)",
     "command(cp)",
@@ -326,7 +333,7 @@ def build_phase_prompt(
         f"{delta_ctx}\n"
         "Cadre d'exécution (mode non-interactif lecture seule) :\n"
         "- Opère en lecture seule : ne modifie et ne crée aucun fichier dans le dépôt.\n"
-        "- Utilise `read_file` et des commandes d'inspection en lecture seule (`find`, `rg`, `grep`, `ls`, `cat`, `head`, `tail`, `wc`, `git ls-files`, `git log`).\n"
+        "- Utilise `read_file` pour lire les fichiers et uniquement des commandes d'inspection en lecture seule autorisées (`rg`, `grep`, `ls`, `wc`, `git ls-files`, `git log`, `git show`).\n"
         "- Base ton analyse directement sur le code local du dépôt et les rapports générés (évite les recherches web superflues afin de garder un temps d'exécution court).\n"
         "- Adopte une posture strictement défensive orientée remédiation : ne génère jamais de payload offensif, "
         "de requête d'exploitation concrète ni de secret en clair.\n"

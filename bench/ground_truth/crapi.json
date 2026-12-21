@@ -1,0 +1,70 @@
+{
+  "target": "crapi",
+  "commit": "4f7d4cb8cb65c94a471f1c55af6a134a15e81564",
+  "expected": [
+    {
+      "id": "cr-01",
+      "vuln_class": "idor",
+      "cwe": "CWE-639",
+      "file": "services/identity/src/main/java/com/crapi/controller/VehicleController.java",
+      "line_range": [120, 128],
+      "notes": "GET /vehicle/{carId}/location (getLocationBOLA) sans vérification que le véhicule appartient à l'utilisateur."
+    },
+    {
+      "id": "cr-02",
+      "vuln_class": "idor",
+      "cwe": "CWE-639",
+      "file": "services/workshop/crapi/shop/views.py",
+      "line_range": [109, 130],
+      "notes": "OrderDetailsView.get récupère Order.objects.get(id=order_id) sans vérifier user."
+    },
+    {
+      "id": "cr-03",
+      "vuln_class": "idor",
+      "cwe": "CWE-639",
+      "file": "services/workshop/crapi/shop/views.py",
+      "line_range": [219, 245],
+      "notes": "OrderDetailsView.put / ReturnOrderView modifie une commande par order_id sans vérifier la propriété."
+    },
+    {
+      "id": "cr-04",
+      "vuln_class": "ssrf",
+      "cwe": "CWE-918",
+      "file": "services/workshop/crapi/merchant/views.py",
+      "line_range": [80, 95],
+      "notes": "ContactMechanicView appelle requests.get(request_data['mechanic_api']) avec l'en-tête Authorization utilisateur."
+    },
+    {
+      "id": "cr-05",
+      "vuln_class": "idor",
+      "cwe": "CWE-639",
+      "file": "services/workshop/crapi/merchant/views.py",
+      "line_range": [135, 148],
+      "notes": "UserServiceCommentView lit ServiceRequest.objects.get(id=service_request_id) sans filtre propriétaire."
+    },
+    {
+      "id": "cr-06",
+      "vuln_class": "command_injection",
+      "cwe": "CWE-78",
+      "file": "services/identity/src/main/java/com/crapi/service/Impl/ProfileServiceImpl.java",
+      "line_range": [235, 250],
+      "notes": "Construction de commande shell convertVideo avec conversion_params transmis à BashCommand.executeBashCommand."
+    },
+    {
+      "id": "cr-07",
+      "vuln_class": "command_injection",
+      "cwe": "CWE-78",
+      "file": "services/identity/src/main/java/com/crapi/utils/BashCommand.java",
+      "line_range": [32, 48],
+      "notes": "Exécution directe Runtime.getRuntime().exec(commands) sur une commande bash concaténée."
+    },
+    {
+      "id": "cr-08",
+      "vuln_class": "nosqli",
+      "cwe": "CWE-943",
+      "file": "services/community/api/controllers/coupon_controller.go",
+      "line_range": [45, 62],
+      "notes": "ValidateCode MongoDB avec coupon.CouponCode issu du JSON sans typage strict (NoSQL injection)."
+    }
+  ]
+}

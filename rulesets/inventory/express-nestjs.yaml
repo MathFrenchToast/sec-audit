@@ -1,0 +1,112 @@
+rules:
+  - id: sec-audit.inventory.express.endpoint
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "endpoint|express|$METHOD|$PATH|$HANDLER"
+    metadata:
+      sec-audit-inventory: endpoint
+      framework: express
+    patterns:
+      - pattern-either:
+          - pattern: $APP.$METHOD($PATH, $...MW, $HANDLER)
+          - pattern: $APP.$METHOD($PATH, $HANDLER)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: "^(get|post|put|patch|delete|all)$"
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "^(['\"`/]|\\[['\"`/])"
+
+  - id: sec-audit.inventory.express.route-chain
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "endpoint|express|$METHOD|$PATH|$HANDLER"
+    metadata:
+      sec-audit-inventory: endpoint
+      framework: express
+    patterns:
+      - pattern-either:
+          - pattern: $APP.route($PATH).$METHOD($...MW, $HANDLER)
+          - pattern: $APP.route($PATH).$METHOD($HANDLER)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: "^(get|post|put|patch|delete|all)$"
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "^['\"`/]"
+
+  - id: sec-audit.inventory.express.mount-or-auth-middleware
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "middleware|express|$PATH|$...MW"
+    metadata:
+      sec-audit-inventory: middleware
+      framework: express
+    patterns:
+      - pattern: $APP.use($PATH, $...MW)
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "^(['\"`/]|\\[['\"`/])"
+
+  - id: sec-audit.inventory.express.global-middleware
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "global_auth|express|$MW"
+    metadata:
+      sec-audit-inventory: global_auth
+      framework: express
+    patterns:
+      - pattern: $APP.use($MW)
+      - metavariable-regex:
+          metavariable: $MW
+          regex: "(?i)(auth|jwt|passport|session|guard|verify|protect|security|rbac|acl|token)"
+
+  - id: sec-audit.inventory.nestjs.endpoint
+    languages: [typescript]
+    severity: INFO
+    message: "endpoint|nestjs|$METHOD|$PATH|$HANDLER"
+    metadata:
+      sec-audit-inventory: endpoint
+      framework: nestjs
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @$METHOD($PATH)
+              $HANDLER(...) { ... }
+          - pattern: |
+              @$METHOD()
+              $HANDLER(...) { ... }
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: "^(Get|Post|Put|Patch|Delete|All)$"
+
+  - id: sec-audit.inventory.nestjs.guard
+    languages: [typescript]
+    severity: INFO
+    message: "auth_decorator|nestjs|$...GUARD"
+    metadata:
+      sec-audit-inventory: auth_decorator
+      framework: nestjs
+    pattern-either:
+      - pattern: |
+          @UseGuards($...GUARD)
+          class $CLS { ... }
+      - pattern: |
+          @UseGuards($...GUARD)
+          $HANDLER(...) { ... }
+
+  - id: sec-audit.inventory.js.entrypoint-other
+    languages: [javascript, typescript]
+    severity: INFO
+    message: "entrypoint_other|message_consumer|$EVENT"
+    metadata:
+      sec-audit-inventory: entrypoint_other
+      kind: message_consumer
+    patterns:
+      - pattern-either:
+          - pattern: $IO.on($EVENT, $HANDLER)
+          - pattern: $QUEUE.process($EVENT, $HANDLER)
+          - pattern: cron.schedule($EVENT, $HANDLER)
+      - metavariable-regex:
+          metavariable: $EVENT
+          regex: "^['\"`]"

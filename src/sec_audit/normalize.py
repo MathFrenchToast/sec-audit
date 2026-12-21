@@ -19,9 +19,20 @@ SECRET_RULE_ID_RE = re.compile(
     r"(?i)(secret|password|passwd|credential|token|api[-_]?key|private[-_]?key|hmac[-_]?key|hardcoded)"
 )
 SECRET_CWES = frozenset({"CWE-798", "CWE-259", "CWE-321"})
-LITERAL_ASSIGN_SECRET_RE = re.compile(
-    r"""(?i)(\b(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?secret)\s*[:=]\s*)(['"])([^'"]{4,})\2"""
+SENSITIVE_KEY_PART = (
+    r"[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|"
+    r"access[_-]?key|client[_-]?secret|auth[_-]?key|signing[_-]?key|encryption[_-]?key)"
 )
+LITERAL_ASSIGN_SECRET_RE = re.compile(
+    rf"""(?i)((?:['"])?{SENSITIVE_KEY_PART}(?:['"])?\s*[:=]\s*)(['"])([^'"\n]{{4,}})\2"""
+)
+BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})")
+BASIC_AUTH_RE = re.compile(r"(?i)\b(Basic\s+)([A-Za-z0-9+/=]{12,})")
+UNQUOTED_ENV_SECRET_RE = re.compile(
+    rf"(?im)(^(?:\s*\d+:\s*)?(?:export\s+)?{SENSITIVE_KEY_PART}\s*=\s*)([^\s'\"#()\[\]{{}}$<>|;,`]+)(?=$|\s|#)"
+)
+SAFE_UNQUOTED_VALUES = frozenset({"none", "null", "true", "false", "undefined", "empty", "redacted", "[redacted]"})
+ATTR_ACCESS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
 KNOWN_SECRET_PATTERNS = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"),
@@ -44,13 +55,23 @@ def _shannon_entropy(value: str) -> float:
 
 
 def redact_snippet(text: str) -> str:
-    """Redact literal secrets, known token prefixes, PEM keys, and high-entropy quoted strings."""
+    """Redact literal secrets, JSON keys, Bearer/Basic tokens, unquoted .env values, PEM keys, and high-entropy strings."""
     if not text:
         return text
     redacted = text
     for pat in KNOWN_SECRET_PATTERNS:
         redacted = pat.sub("[REDACTED]", redacted)
+    redacted = BEARER_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = BASIC_AUTH_RE.sub(r"\1[REDACTED]", redacted)
     redacted = LITERAL_ASSIGN_SECRET_RE.sub(r"\1\2[REDACTED]\2", redacted)
+
+    def _redact_unquoted(match: re.Match[str]) -> str:
+        prefix, val = match.group(1), match.group(2)
+        if len(val) < 4 or val.lower() in SAFE_UNQUOTED_VALUES or ATTR_ACCESS_RE.match(val):
+            return match.group(0)
+        return f"{prefix}[REDACTED]"
+
+    redacted = UNQUOTED_ENV_SECRET_RE.sub(_redact_unquoted, redacted)
 
     def _redact_high_entropy(match: re.Match[str]) -> str:
         quote, inner = match.group(1), match.group(2)

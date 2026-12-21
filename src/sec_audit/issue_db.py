@@ -512,7 +512,23 @@ def sync_findings_to_db(
                     changed_files.append(old_path)
             changed_files.sort()
 
-        core_security_changed = any(is_core_security_path(p) for p in changed_files)
+        surface_files: set[str] = set()
+        surface_path = out_dir / "surface.json"
+        if surface_path.is_file():
+            try:
+                sdata = json.loads(surface_path.read_text(encoding="utf-8"))
+                for key in ("endpoints", "sinks", "entrypoints_other"):
+                    for item in sdata.get(key) or []:
+                        fp_s = str(item.get("file") or "").strip()
+                        if fp_s:
+                            surface_files.add(fp_s)
+            except (OSError, json.JSONDecodeError):
+                surface_files = set()
+
+        if surface_files:
+            core_security_changed = any(p in surface_files for p in changed_files)
+        else:
+            core_security_changed = any(is_core_security_path(p) for p in changed_files)
 
         cur = conn.execute(
             "INSERT INTO runs (created_at, project, git_commit, scanners_json, total_findings) VALUES (?, ?, ?, ?, ?)",

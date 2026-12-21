@@ -1,0 +1,102 @@
+{
+  "target": "juice-shop",
+  "commit": "2ce4a9b3f6eabb27affe2cdb80cee71958142ac2",
+  "expected": [
+    {
+      "id": "js-01",
+      "vuln_class": "sqli",
+      "cwe": "CWE-89",
+      "file": "routes/login.ts",
+      "line_range": [30, 40],
+      "notes": "Interpolation directe de req.body.email dans models.sequelize.query (loginAdminChallenge)."
+    },
+    {
+      "id": "js-02",
+      "vuln_class": "sqli",
+      "cwe": "CWE-89",
+      "file": "routes/search.ts",
+      "line_range": [20, 30],
+      "notes": "Interpolation directe de req.query.q dans models.sequelize.query (unionSqlInjectionChallenge)."
+    },
+    {
+      "id": "js-03",
+      "vuln_class": "idor",
+      "cwe": "CWE-639",
+      "file": "routes/basket.ts",
+      "line_range": [15, 28],
+      "notes": "Accès au panier par req.params.id sans vérifier l'appartenance à l'utilisateur authentifié."
+    },
+    {
+      "id": "js-04",
+      "vuln_class": "idor",
+      "cwe": "CWE-639",
+      "file": "routes/order.ts",
+      "line_range": [30, 45],
+      "notes": "Validation de commande sur BasketModel.findOne({ where: { id } }) sans contrôle d'appartenance."
+    },
+    {
+      "id": "js-05",
+      "vuln_class": "open_redirect",
+      "cwe": "CWE-601",
+      "file": "routes/redirect.ts",
+      "line_range": [12, 22],
+      "notes": "res.redirect(toUrl) avec validation allowlist contournable par sous-chaîne."
+    },
+    {
+      "id": "js-06",
+      "vuln_class": "path_traversal",
+      "cwe": "CWE-22",
+      "file": "routes/fileServer.ts",
+      "line_range": [25, 36],
+      "notes": "res.sendFile(path.resolve('ftp/', file)) vulnérable au contournement d'extension / null-byte."
+    },
+    {
+      "id": "js-07",
+      "vuln_class": "ssrf",
+      "cwe": "CWE-918",
+      "file": "routes/profileImageUrlUpload.ts",
+      "line_range": [18, 30],
+      "notes": "fetch(req.body.imageUrl) sans restriction de schéma/hôte/IP interne."
+    },
+    {
+      "id": "js-08",
+      "vuln_class": "code_injection",
+      "cwe": "CWE-94",
+      "file": "routes/userProfile.ts",
+      "line_range": [60, 72],
+      "notes": "eval(code) sur un nom d'utilisateur contrôlé (SSTI / code injection)."
+    },
+    {
+      "id": "js-09",
+      "vuln_class": "code_injection",
+      "cwe": "CWE-94",
+      "file": "routes/b2bOrder.ts",
+      "line_range": [18, 28],
+      "notes": "vm.runInContext('safeEval(orderLinesData)', sandbox) sur une entrée JSON utilisateur."
+    },
+    {
+      "id": "js-10",
+      "vuln_class": "xxe",
+      "cwe": "CWE-611",
+      "file": "lib/xml.ts",
+      "line_range": [32, 42],
+      "notes": "libxml2 ParseOption.XML_PARSE_NOENT | XML_PARSE_DTDLOAD activés lors de l'upload XML."
+    },
+    {
+      "id": "js-11",
+      "vuln_class": "path_traversal",
+      "cwe": "CWE-22",
+      "file": "routes/fileUpload.ts",
+      "line_range": [27, 50],
+      "notes": "Extraction d'archive ZIP (Zip Slip) via unzipper sans normalisation stricte du chemin cible."
+    },
+    {
+      "id": "js-12",
+      "vuln_class": "nosqli",
+      "cwe": "CWE-943",
+      "file": "routes/updateProductReviews.ts",
+      "line_range": [13, 30],
+      "notes": "Mise à jour MongoDB/MarsDB avec req.body.id non validé (noSqlReviewsChallenge / forgedReviewChallenge)."
+    }
+  ]
+}

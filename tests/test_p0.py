@@ -889,16 +889,15 @@ class TestP04HardenLlmAdapters(unittest.TestCase):
             "command(rg)",
             "command(grep)",
             "command(ls)",
-            "command(cat)",
-            "command(head)",
-            "command(tail)",
             "command(wc)",
             "command(git ls-files)",
             "command(git log)",
             "command(git show)",
-            "command(find)",
         ):
             self.assertIn(allowed_cmd, allow)
+        for denied_cmd in ("command(cat)", "command(head)", "command(tail)", "command(find)"):
+            self.assertNotIn(denied_cmd, allow)
+            self.assertIn(denied_cmd, deny)
         self.assertIn("write_file(*)", deny)
         self.assertTrue(any(".env" in r and r.startswith("read_file(") for r in deny))
         self.assertTrue(any(".pem" in r and r.startswith("read_file(") for r in deny))

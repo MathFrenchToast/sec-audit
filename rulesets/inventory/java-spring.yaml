@@ -1,0 +1,65 @@
+rules:
+  - id: sec-audit.inventory.spring.endpoint
+    languages: [java]
+    severity: INFO
+    message: "endpoint|spring|$ANN|$PATH|$HANDLER"
+    metadata:
+      sec-audit-inventory: endpoint
+      framework: spring
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @$ANN($PATH)
+              $RET $HANDLER(...) { ... }
+          - pattern: |
+              @$ANN(value = $PATH, ...)
+              $RET $HANDLER(...) { ... }
+          - pattern: |
+              @$ANN(path = $PATH, ...)
+              $RET $HANDLER(...) { ... }
+      - metavariable-regex:
+          metavariable: $ANN
+          regex: "^(GetMapping|PostMapping|PutMapping|PatchMapping|DeleteMapping|RequestMapping)$"
+
+  - id: sec-audit.inventory.spring.auth-annotation
+    languages: [java]
+    severity: INFO
+    message: "auth_decorator|spring|$ANN|$HANDLER"
+    metadata:
+      sec-audit-inventory: auth_decorator
+      framework: spring
+    patterns:
+      - pattern: |
+          @$ANN(...)
+          $RET $HANDLER(...) { ... }
+      - metavariable-regex:
+          metavariable: $ANN
+          regex: "^(PreAuthorize|Secured|RolesAllowed)$"
+
+  - id: sec-audit.inventory.spring.global-security
+    languages: [java]
+    severity: INFO
+    message: "global_auth|spring|$HANDLER"
+    metadata:
+      sec-audit-inventory: global_auth
+      framework: spring
+    pattern-either:
+      - pattern: |
+          SecurityFilterChain $HANDLER(HttpSecurity $HTTP, ...) { ... }
+      - pattern: |
+          void configure(HttpSecurity $HTTP) { ... }
+
+  - id: sec-audit.inventory.spring.entrypoint-other
+    languages: [java]
+    severity: INFO
+    message: "entrypoint_other|message_consumer|$HANDLER"
+    metadata:
+      sec-audit-inventory: entrypoint_other
+      kind: message_consumer
+    patterns:
+      - pattern: |
+          @$ANN(...)
+          $RET $HANDLER(...) { ... }
+      - metavariable-regex:
+          metavariable: $ANN
+          regex: "^(KafkaListener|RabbitListener|JmsListener|Scheduled)$"
