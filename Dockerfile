@@ -111,7 +111,11 @@ COPY src/ /opt/sec-audit/src/
 COPY rulesets/custom/ /opt/sec-audit/rules/custom/
 COPY rulesets/inventory/ /opt/sec-audit/rules/inventory/
 COPY bin/container-entrypoint.sh /opt/sec-audit/bin/container-entrypoint.sh
-RUN chmod +x /opt/sec-audit/bin/container-entrypoint.sh
+RUN chmod +x /opt/sec-audit/bin/container-entrypoint.sh \
+    && python3 -m sec_audit.candidates --build-index \
+        --community-dir /opt/sec-audit/rules/community \
+        --custom-dir /opt/sec-audit/rules/custom \
+        --output /opt/sec-audit/rules/rules-index.json
 
 ENTRYPOINT ["/opt/sec-audit/bin/container-entrypoint.sh"]
 CMD ["scan"]

@@ -56,9 +56,11 @@ Options LLM utiles :
 * `--llm-model MODEL` : force le modèle (`--model` pour `agy`/`claude`, `-m` pour `opencode`). Exemples `agy` : `gemini-4-carbon-medium`, `gemini-4-neon-high`, `claude-sonnet-5-5-medium`.
 * `--llm-effort LEVEL` : niveau de raisonnement pour `agy` (`low`, `medium`, `high`, `xhigh`, `max`).
 * `--llm-timeout 15m` : timeout par phase LLM (défaut : `15m`).
+* `--llm-jobs 4` : nombre de lots exécutés en parallèle pour la vérification des candidats D4 (défaut : `4`).
+* `--max-candidates 400` : plafond de candidats priorisés dans `candidates.json` (défaut : `400`).
 * `--resume` : **reprise automatique** (saute uniquement les phases dont le `run_id` correspond au run courant, et reprend une conversation `agy`/`claude` interrompue via son `conversation_id`/`session_id`).
 * `--llm-only` : ignore la Phase 1 Docker si `findings-compact.json` existe déjà, et relance uniquement les phases LLM + consolidation finale.
-* `--skip-triage` / `--skip-logic` : n'exécuter qu'une des deux phases LLM.
+* `--skip-verify` / `--skip-triage` / `--skip-logic` : ignorer sélectivement la vérification D4, la Phase 2 ou la Phase 3.
 * `--require-llm` : fait échouer la commande avec le code `4` si une phase LLM échoue (par défaut, un échec LLM émet un avertissement et poursuit vers la consolidation et le gate).
 * `--dry-run-llm` : afficher les commandes CLI exactes sans appeler le LLM.
 
@@ -151,7 +153,11 @@ Ouvrez `.audit-report/AUDIT_REPORT.html` dans n'importe quel navigateur (aucune 
 | `scan-manifest.json` | Manifeste d'exécution Phase 1 : codes de sortie, durées, versions/digests épinglés, `rules_ref`, exclusions et `files_in_error` Opengrep. |
 | `gate.json` | Résultat structuré de l'évaluation du gate CI (`--fail-on`) et du contrôle fail-closed. |
 | `sbom.cdx.json` | Inventaire logiciel **CycloneDX** avec vulnérabilités (conformité CRA / Dependency-Track). |
-| `findings-compact.json` | Findings normalisés, dédoublonnés, avec extraits courts assainis et secrets masqués (entrée LLM). |
+| `findings-compact.json` | Findings `detect` normalisés (haute/moyenne confiance + custom + secrets/SCA/IaC), dédoublonnés, avec secrets masqués. |
+| `surface.json` | Cartographie déterministe auto-détectée (langages, frameworks, endpoints, `auth`, `id_params`, sinks dangereux). |
+| `candidates.json` | Pistes `audit`/confiance `LOW` + sinks non couverts, priorisés (`auth: absent` → `sink` → CWE), destinés à la vérification D4. |
+| `verified-candidates.json` | Verdicts structurés D4 (`CONFIRMED` / `UNCERTAIN` / `REFUTED`) avec trace vérifiée sur disque et sévérité en contexte. |
+| `coverage.json` | Carte de couverture (endpoints, candidats vérifiés/écartés, langages sans règles, erreurs de parsing, lots LLM). |
 | `SUMMARY.md` & `audit-report.html` | Synthèse immédiate post-scan (HTML autonome, zéro CDN). |
 | `TRIAGE.md` & `LOGIC_AUDIT.md` | Analyses produites par les skills LLM (liées au `run_id` courant ; versions précédentes archivées dans `previous/`). |
 | `llm-metrics.json` | Suivi des tokens (`input`/`output`/`cache`/`total`), durées, coûts et `conversation_id` (utilisé par `--resume`). |

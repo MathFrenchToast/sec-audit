@@ -35,3 +35,22 @@ _Jalon J3 / D2 : cartographie surface.json + auto-détection stack (rappel route
 - **`juice-shop`** (6 manquées) : `js-03` (idor, `routes/basket.ts`), `js-04` (idor, `routes/order.ts`), `js-07` (ssrf, `routes/profileImageUrlUpload.ts`), `js-10` (xxe, `lib/xml.ts`), `js-11` (path_traversal, `routes/fileUpload.ts`), `js-12` (nosqli, `routes/updateProductReviews.ts`)
 - **`crapi`** (8 manquées) : `cr-01` (idor, `services/identity/src/main/java/com/crapi/controller/VehicleController.java`), `cr-02` (idor, `services/workshop/crapi/shop/views.py`), `cr-03` (idor, `services/workshop/crapi/shop/views.py`), `cr-04` (ssrf, `services/workshop/crapi/merchant/views.py`), `cr-05` (idor, `services/workshop/crapi/merchant/views.py`), `cr-06` (command_injection, `services/identity/src/main/java/com/crapi/service/Impl/ProfileServiceImpl.java`), `cr-07` (command_injection, `services/identity/src/main/java/com/crapi/utils/BashCommand.java`), `cr-08` (nosqli, `services/community/api/controllers/coupon_controller.go`)
 - **`nodegoat`** (5 manquées) : `ng-02` (nosqli, `app/data/allocations-dao.js`), `ng-03` (idor, `app/routes/allocations.js`), `ng-04` (ssrf, `app/routes/research.js`), `ng-05` (missing_authz, `app/routes/benefits.js`), `ng-06` (xss, `app/routes/profile.js`)
+
+---
+
+## Run 2026-12-21 15:23 UTC — commit `141e5b7` (`phase1-only`)
+
+_Jalon J4 / D3+D4 : profil detect seul en Phase 1 + candidates.json (audit/LOW + sink-inventory)_
+
+| Cible | Rappel | Précision (code) | Findings affichés | Durée totale | Coût LLM | Détail par classe (rappel) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `juice-shop` | **2/12** (16.7%) | 6.1% (2/33) | 249 | 42.6s | 0 (Phase 1) | `code_injection` 0/2, `idor` 0/2, `nosqli` 0/1, `open_redirect` 0/1, `path_traversal` 0/2, `sqli` 2/2, `ssrf` 0/1, `xxe` 0/1 |
+| `crapi` | **0/8** (0.0%) | 0.0% (0/108) | 462 | 15.6s | 0 (Phase 1) | `command_injection` 0/2, `idor` 0/4, `nosqli` 0/1, `ssrf` 0/1 |
+| `nodegoat` | **0/6** (0.0%) | 0.0% (0/5) | 93 | 8.4s | 0 (Phase 1) | `code_injection` 0/1, `idor` 0/1, `missing_authz` 0/1, `nosqli` 0/1, `ssrf` 0/1, `xss` 0/1 |
+| **TOTAL** | **2/26** (7.7%) | **1.4%** (2/146) | 804 | 66.6s | — | — |
+
+### Failles manquées (baseline)
+
+- **`juice-shop`** (10 manquées) : `js-03` (idor, `routes/basket.ts`), `js-04` (idor, `routes/order.ts`), `js-05` (open_redirect, `routes/redirect.ts`), `js-06` (path_traversal, `routes/fileServer.ts`), `js-07` (ssrf, `routes/profileImageUrlUpload.ts`), `js-08` (code_injection, `routes/userProfile.ts`), `js-09` (code_injection, `routes/b2bOrder.ts`), `js-10` (xxe, `lib/xml.ts`), `js-11` (path_traversal, `routes/fileUpload.ts`), `js-12` (nosqli, `routes/updateProductReviews.ts`)
+- **`crapi`** (8 manquées) : `cr-01` (idor, `services/identity/src/main/java/com/crapi/controller/VehicleController.java`), `cr-02` (idor, `services/workshop/crapi/shop/views.py`), `cr-03` (idor, `services/workshop/crapi/shop/views.py`), `cr-04` (ssrf, `services/workshop/crapi/merchant/views.py`), `cr-05` (idor, `services/workshop/crapi/merchant/views.py`), `cr-06` (command_injection, `services/identity/src/main/java/com/crapi/service/Impl/ProfileServiceImpl.java`), `cr-07` (command_injection, `services/identity/src/main/java/com/crapi/utils/BashCommand.java`), `cr-08` (nosqli, `services/community/api/controllers/coupon_controller.go`)
+- **`nodegoat`** (6 manquées) : `ng-01` (code_injection, `app/routes/contributions.js`), `ng-02` (nosqli, `app/data/allocations-dao.js`), `ng-03` (idor, `app/routes/allocations.js`), `ng-04` (ssrf, `app/routes/research.js`), `ng-05` (missing_authz, `app/routes/benefits.js`), `ng-06` (xss, `app/routes/profile.js`)

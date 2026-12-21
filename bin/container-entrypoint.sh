@@ -11,6 +11,8 @@ TRIVY_SEVERITY="${SEC_AUDIT_TRIVY_SEVERITY:-HIGH,CRITICAL}"
 COMMUNITY_RULES="${SEC_AUDIT_COMMUNITY_RULES:-/opt/sec-audit/rules/community}"
 BUILTIN_CUSTOM_RULES="${SEC_AUDIT_BUILTIN_CUSTOM_RULES:-/opt/sec-audit/rules/custom}"
 INVENTORY_RULES="${SEC_AUDIT_INVENTORY_RULES:-/opt/sec-audit/rules/inventory}"
+RULES_INDEX="${SEC_AUDIT_RULES_INDEX:-/opt/sec-audit/rules/rules-index.json}"
+MAX_CANDIDATES="${SEC_AUDIT_MAX_CANDIDATES:-400}"
 EXTRA_CUSTOM_RULES="/custom-rules"
 
 # Default non-relevant directories and generated artifacts excluded from static scans
@@ -476,12 +478,18 @@ Path(os.environ["SEC_AUDIT_MANIFEST_OUT"]).write_text(
 )
 PYEOF
 
-# 4. Normalisation SARIF -> findings-compact.json & rapport HTML/Markdown immédiat
-echo "[4/4] Normalisation SARIF et génération des rapports..."
+# 4. Normalisation SARIF -> findings-compact.json + candidates.json + coverage.json & rapport HTML/Markdown immédiat
+echo "[4/4] Normalisation SARIF (detect vs candidate) et génération des rapports..."
+rm -f "${OUT_DIR}/candidates.json" "${OUT_DIR}/coverage.json"
+NORM_EXTRA_ARGS=(--max-candidates "${MAX_CANDIDATES}")
+if [ -f "${RULES_INDEX}" ]; then
+    NORM_EXTRA_ARGS+=(--rules-index "${RULES_INDEX}")
+fi
 python3 -m sec_audit.normalize \
     --src-dir "${SRC_DIR}" \
     --out-dir "${OUT_DIR}" \
-    --project-name "${PROJECT_NAME}"
+    --project-name "${PROJECT_NAME}" \
+    "${NORM_EXTRA_ARGS[@]}"
 
 python3 -m sec_audit.render_report \
     --out-dir "${OUT_DIR}" \
@@ -496,6 +504,8 @@ echo "  - Rapport HTML : ${OUT_DIR}/audit-report.html"
 echo "  - Synthèse MD  : ${OUT_DIR}/SUMMARY.md"
 echo "  - Input LLM    : ${OUT_DIR}/findings-compact.json"
 echo "  - Surface      : ${OUT_DIR}/surface.json"
+echo "  - Candidats    : ${OUT_DIR}/candidates.json"
+echo "  - Couverture   : ${OUT_DIR}/coverage.json"
 echo "  - Manifeste    : ${OUT_DIR}/scan-manifest.json"
 echo "  - SBOM CRA     : ${OUT_DIR}/sbom.cdx.json"
 echo "  - SARIF bruts  : ${OUT_DIR}/{gitleaks,trivy,opengrep}.sarif"

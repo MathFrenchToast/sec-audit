@@ -74,8 +74,11 @@ Fournir un outil d'audit de sécurité applicative **clé en main**, exécutable
   - Création de `src/sec_audit/surface.py` : auto-détection des langages (façon GitHub Linguist) + frameworks par manifestes, sélection dynamique des rulesets d'inventaire, génération de `surface.json` avec IDs stables sans numéro de ligne (`ep-…`, `sk-…`), `auth` (`present`/`absent`/`unknown`) et `id_params`.
   - Intégration dans `Dockerfile`, `bin/container-entrypoint.sh` (`[3b/4]` + `scan-manifest.json`) et `src/sec_audit/issue_db.py` (`core_security_changed` basé sur `surface.json`).
   - Fixtures (`tests/fixtures/inventory/{express,python-web,java-spring}`), tests TDD (`tests/test_d2_surface.py`), comptage Juice Shop (`111/111 = 100 %`, `4 s`) et run du banc `bench/RESULTS.md`.
-- [ ] **17. Jalons J4 à J7 (`D3` à `D7`)**
-  - J4 (`D3` + `D4`) : séparation `detect`/`candidate` + vérification LLM parallèle avec trace vérifiée, sévérité en contexte et cache SQLite.
+- [x] **17. Jalon J4 : Séparation `detect`/`candidate` (`D3`) & Vérification LLM parallèle (`D4`)**
+  - `D3` : création de `src/sec_audit/candidates.py`, génération de `/opt/sec-audit/rules/rules-index.json` dans `Dockerfile`, séparation `detect` (findings-compact.json) vs `candidate` + `sink-inventory` (`candidates.json`, `coverage.json`, plafond priorisé `--max-candidates 400`).
+  - `D4` : création de `src/sec_audit/verify.py` et `skills/03-verify-candidates.md` : validation déterministe des traces sur disque (anti-symlink/traversal, `entrée non inventoriée`), table pure `compute_contextual_severity()`, exécution parallèle par lots (`--llm-jobs 4`, 1 relance), migration SQLite `PRAGMA user_version = 2` (`verify_cache` différentiel).
+  - Tests TDD (`tests/test_j4_d3_d4.py` : 53/53 tests OK, 0 warning) et run du banc `bench/RESULTS.md`.
+- [ ] **18. Jalons J5 à J7 (`D5`, `D7`, `D6`)**
   - J5 (`D5`) : revue logique métier guidée par `surface.json` + résumé exécutif ≤ 10 lignes.
   - J6 (`D7`) : nouveau rapport orienté détection avec carte de couverture obligatoire.
   - J7 (`D6.1`–`D6.4`) : nouvelles détections haute valeur (CI/CD, supply chain dépôt, reachability SCA déterministe, misconfigs framework).

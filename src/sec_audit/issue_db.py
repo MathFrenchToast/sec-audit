@@ -407,6 +407,20 @@ def _connect(db_path: Path) -> Iterator[sqlite3.Connection]:
             );
             """
         )
+        # Idempotent schema migration via PRAGMA user_version (D4 / ADR-013)
+        user_ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if user_ver < 2:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS verify_cache (
+                    candidate_id TEXT PRIMARY KEY,
+                    trace_hashes_json TEXT NOT NULL,
+                    verdict_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                PRAGMA user_version = 2;
+                """
+            )
         yield conn
         conn.commit()
     except Exception:

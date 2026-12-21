@@ -11,6 +11,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from sec_audit.candidates import (
+    DEFAULT_MAX_CANDIDATES,
+    build_candidates_report,
+    build_initial_coverage,
+    classify_finding_profile,
+)
+
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 ZAP_RISKCODE_MAP = {"3": "HIGH", "2": "MEDIUM", "1": "LOW", "0": "INFO"}
 CWE_PATTERN = re.compile(r"CWE-\d+", re.IGNORECASE)
@@ -487,8 +494,14 @@ def build_compact_report(
     out_dir: Path,
     project_name: str,
     src_dir: Path | None = None,
+    rules_index_path: Path | None = None,
+    max_candidates: int = DEFAULT_MAX_CANDIDATES,
 ) -> dict[str, Any]:
-    """Combine all SARIF files, scan-manifest.json and CycloneDX SBOM in out_dir into a compact structured dict."""
+    """Combine all SARIF files, scan-manifest.json, surface.json and CycloneDX SBOM into findings-compact.json.
+
+    When rules_index_path (or surface.json) is present (D3), separates Opengrep findings into
+    `detect` (kept in findings-compact.json) and `candidate` (written to candidates.json + coverage.json).
+    """
     manifest_path = out_dir / "scan-manifest.json"
     manifest: dict[str, Any] | None = None
     if manifest_path.is_file():
@@ -502,6 +515,21 @@ def build_compact_report(
     manifest_scanners = manifest.get("scanners", {}) if isinstance(manifest, dict) else {}
     if not isinstance(manifest_scanners, dict):
         manifest_scanners = {}
+
+    rules_index: dict[str, Any] | None = None
+    if rules_index_path and rules_index_path.is_file():
+        try:
+            rules_index = json.loads(rules_index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            rules_index = None
+
+    surface_data: dict[str, Any] | None = None
+    surface_path = out_dir / "surface.json"
+    if surface_path.is_file():
+        try:
+            surface_data = json.loads(surface_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            surface_data = None
 
     scanners = [
         ("gitleaks", out_dir / "gitleaks.sarif"),
@@ -558,13 +586,28 @@ def build_compact_report(
 
     # Deduplicate on (scanner, rule_id, file, line)
     seen: set[tuple[str, str, str, int | None]] = set()
-    deduped: list[dict[str, Any]] = []
+    deduped_all: list[dict[str, Any]] = []
     for item in all_findings:
         key = (item["scanner"], item["rule_id"], item["file"], item["line"])
         if key in seen:
             continue
         seen.add(key)
-        deduped.append(item)
+        deduped_all.append(item)
+
+    # D3: split detect vs candidate when rules_index or surface.json is available
+    enable_d3 = (rules_index is not None) or (surface_data is not None)
+    if enable_d3:
+        detect_list: list[dict[str, Any]] = []
+        candidate_list: list[dict[str, Any]] = []
+        for item in deduped_all:
+            if classify_finding_profile(item, rules_index) == "candidate":
+                candidate_list.append(item)
+            else:
+                detect_list.append(item)
+        deduped = detect_list
+    else:
+        deduped = deduped_all
+        candidate_list = []
 
     deduped.sort(
         key=lambda f: (
@@ -585,19 +628,45 @@ def build_compact_report(
 
     sbom_summary = parse_cyclonedx_sbom(out_dir / "sbom.cdx.json")
 
+    summary_block: dict[str, Any] = {
+        "total_findings": len(deduped),
+        "suppressed_inline": suppressed_total,
+        "by_severity": {sev: by_severity.get(sev, 0) for sev in SEVERITY_ORDER},
+        "by_category": dict(by_category),
+        "by_scanner": dict(by_scanner),
+        "scanner_status": scanner_status,
+        "files_in_error": files_in_error_map,
+    }
+
+    if enable_d3:
+        candidates_doc, candidates_meta = build_candidates_report(
+            candidate_findings=candidate_list,
+            detect_findings=deduped,
+            surface_data=surface_data,
+            max_candidates=max_candidates,
+        )
+        (out_dir / "candidates.json").write_text(
+            json.dumps(candidates_doc, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        coverage_doc = build_initial_coverage(
+            surface_data=surface_data,
+            candidates_meta=candidates_meta,
+            manifest_data=manifest,
+            compact_summary=summary_block,
+        )
+        (out_dir / "coverage.json").write_text(
+            json.dumps(coverage_doc, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        summary_block["candidates_count"] = len(candidates_doc["candidates"])
+        summary_block["candidates_trimmed"] = candidates_doc["trimmed_count"]
+
     report: dict[str, Any] = {
         "schema_version": "1.1",
         "project": project_name,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "summary": {
-            "total_findings": len(deduped),
-            "suppressed_inline": suppressed_total,
-            "by_severity": {sev: by_severity.get(sev, 0) for sev in SEVERITY_ORDER},
-            "by_category": dict(by_category),
-            "by_scanner": dict(by_scanner),
-            "scanner_status": scanner_status,
-            "files_in_error": files_in_error_map,
-        },
+        "summary": summary_block,
         "sbom": sbom_summary,
         "findings": deduped,
     }
@@ -611,21 +680,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--src-dir", type=Path, default=None, help="Source repository root (for context snippets)")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory containing SARIF and SBOM files")
     parser.add_argument("--project-name", type=str, default="target-project", help="Project display name")
+    parser.add_argument("--rules-index", type=Path, default=None, help="Optional rules-index.json for detect/candidate split (D3)")
+    parser.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES, help="Max candidates kept in candidates.json")
     args = parser.parse_args(argv)
+
+    rules_idx = args.rules_index
+    if rules_idx is None:
+        default_idx = Path("/opt/sec-audit/rules/rules-index.json")
+        if default_idx.is_file():
+            rules_idx = default_idx
 
     compact = build_compact_report(
         out_dir=args.out_dir,
         project_name=args.project_name,
         src_dir=args.src_dir,
+        rules_index_path=rules_idx,
+        max_candidates=args.max_candidates,
     )
     out_file = args.out_dir / "findings-compact.json"
     out_file.write_text(json.dumps(compact, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    cand_note = ""
+    if "candidates_count" in compact["summary"]:
+        cand_note = f", candidats={compact['summary']['candidates_count']}"
     print(
         f"[normalize] {compact['summary']['total_findings']} findings normalisés "
         f"(CRITICAL={compact['summary']['by_severity']['CRITICAL']}, "
         f"HIGH={compact['summary']['by_severity']['HIGH']}, "
         f"MEDIUM={compact['summary']['by_severity']['MEDIUM']}, "
-        f"LOW={compact['summary']['by_severity']['LOW']}) -> {out_file}"
+        f"LOW={compact['summary']['by_severity']['LOW']}{cand_note}) -> {out_file}"
     )
     return 0
 

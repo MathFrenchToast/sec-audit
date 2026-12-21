@@ -122,8 +122,11 @@ LLM_CMD=""
 LLM_MODEL=""
 LLM_EFFORT=""
 LLM_TIMEOUT="15m"
+LLM_JOBS="4"
+MAX_CANDIDATES="400"
 LLM_ONLY=0
 RESUME=0
+SKIP_VERIFY=0
 SKIP_TRIAGE=0
 SKIP_LOGIC=0
 DRY_RUN_LLM=0
@@ -169,8 +172,11 @@ Options LLM CLI headless (Phases 2 & 3 + consolidation finale automatique):
   --llm-model MODEL       Modèle LLM passé au provider (--model / -m)
   --llm-effort LEVEL      Niveau d'effort de raisonnement pour agy (low|medium|high|xhigh|max)
   --llm-timeout DUR       Timeout par phase LLM (défaut: 15m ; ex. 600s, 20m)
+  --llm-jobs N            Nombre de lots LLM exécutés en parallèle pour la vérification D4 (défaut: 4)
+  --max-candidates N      Plafond de candidats priorisés dans candidates.json (défaut: 400)
   --resume                Reprend automatiquement les phases manquantes ou une session LLM interrompue
   --llm-only              Ignore la Phase 1 Docker et lance uniquement les phases LLM + --finalize
+  --skip-verify           Ignore la vérification parallèle des candidats (D4)
   --skip-triage           Ignore la Phase 2 (01-triage-sast)
   --skip-logic            Ignore la Phase 3 (02-business-logic)
   --dry-run-llm           Affiche les commandes LLM exactes sans les exécuter
@@ -292,12 +298,24 @@ while [[ $# -gt 0 ]]; do
             LLM_TIMEOUT="$2"
             shift 2
             ;;
+        --llm-jobs)
+            LLM_JOBS="$2"
+            shift 2
+            ;;
+        --max-candidates)
+            MAX_CANDIDATES="$2"
+            shift 2
+            ;;
         --resume)
             RESUME=1
             shift
             ;;
         --llm-only)
             LLM_ONLY=1
+            shift
+            ;;
+        --skip-verify)
+            SKIP_VERIFY=1
             shift
             ;;
         --skip-triage)
@@ -557,6 +575,45 @@ evaluate_ci_gate() {
     return $?
 }
 
+run_verify_candidates() {
+    if [[ "${SKIP_VERIFY}" == "1" || "${DRY_RUN_LLM}" == "1" ]]; then
+        return 0
+    fi
+    if [[ ! -s "${OUT_DIR}/candidates.json" ]]; then
+        return 0
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "============================================================"
+    echo " sec-audit — Phase 1c : Vérification parallèle des candidats (D4)"
+    echo "============================================================"
+    local verify_args=(
+        --target-repo "${TARGET_REPO}"
+        --out-dir "${OUT_DIR}"
+        --db "${DB_PATH}"
+        --skills-dir "${TOOL_ROOT}/skills"
+        --llm-jobs "${LLM_JOBS}"
+        --batch-timeout "${LLM_TIMEOUT}"
+    )
+    if [[ -n "${LLM_PROVIDER}" && "${LLM_PROVIDER}" != "none" ]]; then
+        verify_args+=(--provider "${LLM_PROVIDER}")
+    fi
+    if [[ -n "${LLM_CMD}" ]]; then
+        verify_args+=(--llm-cmd "${LLM_CMD}")
+    fi
+    if [[ -n "${LLM_MODEL}" ]]; then
+        verify_args+=(--model "${LLM_MODEL}")
+    fi
+    if [[ -n "${LLM_EFFORT}" ]]; then
+        verify_args+=(--effort "${LLM_EFFORT}")
+    fi
+    if [[ "${NO_GITIGNORE}" == "1" ]]; then
+        verify_args+=(--no-gitignore)
+    fi
+    PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.verify "${verify_args[@]}"
+}
+
 run_llm_phases() {
     if ! command -v python3 >/dev/null 2>&1; then
         echo "Erreur : python3 est requis sur l'hôte pour orchestrer la CLI LLM." >&2
@@ -671,6 +728,7 @@ if [[ "${SKIP_PHASE1}" != "1" ]]; then
         -e "SEC_AUDIT_OFFLINE=${OFFLINE}"
         -e "SEC_AUDIT_NO_GITIGNORE=${NO_GITIGNORE}"
         -e "SEC_AUDIT_TRIVY_SEVERITY=${TRIVY_SEVERITY}"
+        -e "SEC_AUDIT_MAX_CANDIDATES=${MAX_CANDIDATES}"
         -v "${TARGET_REPO}:/src:ro"
         -v "${OUT_DIR}:/out"
     )
@@ -716,9 +774,21 @@ if [[ "${SKIP_PHASE1}" != "1" || -n "${DAST_URL}" || -n "${DAST_API}" ]]; then
     sync_issue_db
 fi
 
-# Phases 2 & 3 + Consolidation finale (si --llm ou --llm-cmd actif)
+# Phases 1c (vérification D4), 2 & 3 + Consolidation finale (si --llm ou --llm-cmd actif)
 LLM_FAILED=0
 if [[ "${HAS_LLM}" == "1" ]]; then
+    if [[ "${SKIP_VERIFY}" != "1" && "${DRY_RUN_LLM}" != "1" && -s "${OUT_DIR}/candidates.json" ]]; then
+        VERIFY_RC=0
+        run_verify_candidates || VERIFY_RC=$?
+        if [[ "${VERIFY_RC}" -eq 130 ]]; then
+            exit 130
+        fi
+        if [[ "${VERIFY_RC}" -ne 0 ]]; then
+            echo "[WARN] Vérification parallèle des candidats (D4) en échec (code ${VERIFY_RC})." >&2
+        else
+            sync_issue_db
+        fi
+    fi
     LLM_RC=0
     run_llm_phases || LLM_RC=$?
     if [[ "${LLM_RC}" -eq 130 ]]; then
