@@ -8,9 +8,10 @@ Il combine :
    * **Trivy** (`vuln,misconfig,license` + **SBOM CycloneDX**) → CVE dépendances, IaC (Dockerfile, Terraform, Kubernetes), licences et SBOM prêt pour la conformité CRA.
    * **Opengrep** (`opengrep-rules` filtré sécurité + `rulesets/custom/`) → SAST multi-langages hors ligne.
    * **Normaliseur SARIF + Générateur HTML autonome** → `findings-compact.json` (optimisé LLM), rapports `.sarif`, `sbom.cdx.json`, `SUMMARY.md` et `audit-report.html` (zéro CDN).
-2. **Une phase agentique (LLM via skills, ~35 à 45 min)** :
+2. **Une phase agentique structurée (LLM via skills, parallèle et cachée en SQLite)** :
+   * [skills/03-verify-candidates.md](skills/03-verify-candidates.md) → vérification parallèle des candidats D4 avec validation de trace sur disque → `verified-candidates.json`.
    * [skills/01-triage-sast.md](skills/01-triage-sast.md) → triage Vrai/Faux positif et reachability CVE → `TRIAGE.md`.
-   * [skills/02-business-logic.md](skills/02-business-logic.md) → audit hors-SAST (IDOR/BOLA, authz, workflows, race conditions, SSRF) → `LOGIC_AUDIT.md`.
+   * [skills/02-business-logic.md](skills/02-business-logic.md) → revue de logique métier guidée par `surface.json` (lots de ≤ 10 endpoints priorisés + checklist fermée 7 points + passe transverse `global-config`) → `logic-audit.json` + synthèse courte `LOGIC_AUDIT.md` (≤ 10 lignes).
 3. **Une consolidation finale (~5 min)** :
    * `sec-audit --finalize /chemin/vers/repo` intègre `TRIAGE.md` et `LOGIC_AUDIT.md` dans le rapport final `AUDIT_REPORT.html` + `AUDIT_REPORT.md`.
 
@@ -56,8 +57,9 @@ Options LLM utiles :
 * `--llm-model MODEL` : force le modèle (`--model` pour `agy`/`claude`, `-m` pour `opencode`). Exemples `agy` : `gemini-4-carbon-medium`, `gemini-4-neon-high`, `claude-sonnet-5-5-medium`.
 * `--llm-effort LEVEL` : niveau de raisonnement pour `agy` (`low`, `medium`, `high`, `xhigh`, `max`).
 * `--llm-timeout 15m` : timeout par phase LLM (défaut : `15m`).
-* `--llm-jobs 4` : nombre de lots exécutés en parallèle pour la vérification des candidats D4 (défaut : `4`).
+* `--llm-jobs 4` : nombre de lots exécutés en parallèle pour la vérification D4 et la revue logique guidée D5 (défaut : `4`).
 * `--max-candidates 400` : plafond de candidats priorisés dans `candidates.json` (défaut : `400`).
+* `--logic-time-budget SEC` : budget de temps global optionnel (en secondes) pour la revue guidée D5 (les lots non démarrés sont tracés `skipped: time_budget` dans `coverage.json`).
 * `--resume` : **reprise automatique** (saute uniquement les phases dont le `run_id` correspond au run courant, et reprend une conversation `agy`/`claude` interrompue via son `conversation_id`/`session_id`).
 * `--llm-only` : ignore la Phase 1 Docker si `findings-compact.json` existe déjà, et relance uniquement les phases LLM + consolidation finale.
 * `--skip-verify` / `--skip-triage` / `--skip-logic` : ignorer sélectivement la vérification D4, la Phase 2 ou la Phase 3.
@@ -157,9 +159,10 @@ Ouvrez `.audit-report/AUDIT_REPORT.html` dans n'importe quel navigateur (aucune 
 | `surface.json` | Cartographie déterministe auto-détectée (langages, frameworks, endpoints, `auth`, `id_params`, sinks dangereux). |
 | `candidates.json` | Pistes `audit`/confiance `LOW` + sinks non couverts, priorisés (`auth: absent` → `sink` → CWE), destinés à la vérification D4. |
 | `verified-candidates.json` | Verdicts structurés D4 (`CONFIRMED` / `UNCERTAIN` / `REFUTED`) avec trace vérifiée sur disque et sévérité en contexte. |
-| `coverage.json` | Carte de couverture (endpoints, candidats vérifiés/écartés, langages sans règles, erreurs de parsing, lots LLM). |
+| `logic-audit.json` | Résultats structurés D5 : checklist 7 points par endpoint, passe transverse `global-config` et constats `logic` validés sur disque. |
+| `coverage.json` | Carte de couverture (endpoints revus/ignorés, candidats vérifiés/écartés, langages sans règles, erreurs de parsing, lots LLM). |
 | `SUMMARY.md` & `audit-report.html` | Synthèse immédiate post-scan (HTML autonome, zéro CDN). |
-| `TRIAGE.md` & `LOGIC_AUDIT.md` | Analyses produites par les skills LLM (liées au `run_id` courant ; versions précédentes archivées dans `previous/`). |
+| `TRIAGE.md` & `LOGIC_AUDIT.md` | Triage Phase 2 et synthèse exécutive courte Phase 3 (≤ 10 lignes + tableau de constats, liés au `run_id` courant ; versions précédentes archivées dans `previous/`). |
 | `llm-metrics.json` | Suivi des tokens (`input`/`output`/`cache`/`total`), durées, coûts et `conversation_id` (utilisé par `--resume`). |
 | `sec-audit.db` & `issues-state.json` | Base SQLite locale + export JSON du suivi d'issues (historique des runs, empreintes, hashs multi-fichiers, statuts `NEW`/`FIXED`/`FALSE_POSITIVE`). |
 | `AUDIT_REPORT.md` & `AUDIT_REPORT.html` | Rapport final consolidé avec bandeau Delta + traçabilité scanners + encart tokens/durée/coût. |
@@ -178,7 +181,7 @@ Ouvrez `.audit-report/AUDIT_REPORT.html` dans n'importe quel navigateur (aucune 
 | Adaptateur | Confinement appliqué par `sec-audit` | Limites connues |
 | :--- | :--- | :--- |
 | **`claude`** | `--restricted --strict-mcp-config --allowedTools Read,Glob,Grep` + `--settings` refusant la lecture des fichiers de secrets (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*.tfstate*`, `.npmrc`, `.pypirc`, `.netrc`) + `--add-dir` si sortie externe. Repli automatique sur `--setting-sources user --strict-mcp-config` avec avertissement si `--restricted` absent. | Dépend de la prise en charge des flags par la version locale de Claude Code. |
-| **`agy`** | `--sandbox` (isolation réseau sortant par défaut + chemins hôte sensibles masqués) + `--settings` éphémère : `write_file(*)`, `read_url(*)` et `read_file` sur fichiers de secrets refusés, liste blanche stricte de commandes (`rg`, `grep`, `ls`, `cat`, `head`, `tail`, `wc`, `git ls-files/log/show`, `find`), refus `-delete`/`-exec`. | Le répertoire projet reste monté dans le sandbox OS ; l'interdiction d'écriture repose sur les règles de permission d'`agy`. |
+| **`agy`** | `--sandbox` (isolation réseau sortant par défaut + chemins hôte sensibles masqués) + `--settings` éphémère : `write_file(*)`, `read_url(*)` et `read_file` sur fichiers de secrets refusés, liste blanche stricte de commandes (`rg`, `grep`, `ls`, `wc`, `git ls-files/log/show`), refus `cat`/`head`/`tail`/`find`, flags dangereux (`-delete`/`-exec`/`--pre`/`git -c`), redirections/subshells et arguments de fichiers sensibles. | Le répertoire projet reste monté dans le sandbox OS ; l'interdiction d'écriture repose sur les règles de permission d'`agy`. |
 | **`opencode`** | Exclu de `--llm auto`. Avertissement explicite + injection best-effort de `OPENCODE_CONFIG_CONTENT` (`edit`/`bash`/`shell`/`webfetch` à `deny`). | **Non garanti lecture seule** : peut charger la configuration locale du dépôt audité ; à éviter sur un dépôt non fiable. |
 | **`--llm-cmd`** | **Aucune restriction** appliquée par `sec-audit`. | L'utilisateur est responsable du confinement de sa commande personnalisée. |
 

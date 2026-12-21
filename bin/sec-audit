@@ -124,6 +124,7 @@ LLM_EFFORT=""
 LLM_TIMEOUT="15m"
 LLM_JOBS="4"
 MAX_CANDIDATES="400"
+LOGIC_TIME_BUDGET=""
 LLM_ONLY=0
 RESUME=0
 SKIP_VERIFY=0
@@ -172,8 +173,9 @@ Options LLM CLI headless (Phases 2 & 3 + consolidation finale automatique):
   --llm-model MODEL       Modèle LLM passé au provider (--model / -m)
   --llm-effort LEVEL      Niveau d'effort de raisonnement pour agy (low|medium|high|xhigh|max)
   --llm-timeout DUR       Timeout par phase LLM (défaut: 15m ; ex. 600s, 20m)
-  --llm-jobs N            Nombre de lots LLM exécutés en parallèle pour la vérification D4 (défaut: 4)
+  --llm-jobs N            Nombre de lots LLM exécutés en parallèle pour D4/D5 (défaut: 4)
   --max-candidates N      Plafond de candidats priorisés dans candidates.json (défaut: 400)
+  --logic-time-budget SEC Budget de temps global optionnel (secondes) pour la revue D5 (défaut: illimité)
   --resume                Reprend automatiquement les phases manquantes ou une session LLM interrompue
   --llm-only              Ignore la Phase 1 Docker et lance uniquement les phases LLM + --finalize
   --skip-verify           Ignore la vérification parallèle des candidats (D4)
@@ -304,6 +306,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --max-candidates)
             MAX_CANDIDATES="$2"
+            shift 2
+            ;;
+        --logic-time-budget)
+            LOGIC_TIME_BUDGET="$2"
             shift 2
             ;;
         --resume)
@@ -614,10 +620,69 @@ run_verify_candidates() {
     PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.verify "${verify_args[@]}"
 }
 
+has_surface_endpoints() {
+    if ! command -v python3 >/dev/null 2>&1 || [[ ! -s "${OUT_DIR}/surface.json" ]]; then
+        return 1
+    fi
+    SEC_AUDIT_SURFACE="${OUT_DIR}/surface.json" python3 - <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+try:
+    data = json.loads(Path(os.environ["SEC_AUDIT_SURFACE"]).read_text(encoding="utf-8"))
+    sys.exit(0 if len(data.get("endpoints") or []) > 0 else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+}
+
+run_guided_logic_audit() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "============================================================"
+    echo " sec-audit — Phase 3 : Revue logique métier guidée par surface.json (D5)"
+    echo "============================================================"
+    local logic_args=(
+        --target-repo "${TARGET_REPO}"
+        --out-dir "${OUT_DIR}"
+        --db "${DB_PATH}"
+        --skills-dir "${TOOL_ROOT}/skills"
+        --llm-jobs "${LLM_JOBS}"
+        --batch-timeout "${LLM_TIMEOUT}"
+    )
+    if [[ -n "${LLM_PROVIDER}" && "${LLM_PROVIDER}" != "none" ]]; then
+        logic_args+=(--provider "${LLM_PROVIDER}")
+    fi
+    if [[ -n "${LLM_CMD}" ]]; then
+        logic_args+=(--llm-cmd "${LLM_CMD}")
+    fi
+    if [[ -n "${LLM_MODEL}" ]]; then
+        logic_args+=(--model "${LLM_MODEL}")
+    fi
+    if [[ -n "${LLM_EFFORT}" ]]; then
+        logic_args+=(--effort "${LLM_EFFORT}")
+    fi
+    if [[ -n "${LOGIC_TIME_BUDGET}" ]]; then
+        logic_args+=(--time-budget-s "${LOGIC_TIME_BUDGET}")
+    fi
+    if [[ "${NO_GITIGNORE}" == "1" ]]; then
+        logic_args+=(--no-gitignore)
+    fi
+    if [[ "${FULL_AUDIT}" == "1" ]]; then
+        logic_args+=(--full)
+    fi
+    PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.logic_audit "${logic_args[@]}"
+}
+
 run_llm_phases() {
+    local force_skip_logic="${1:-0}"
     if ! command -v python3 >/dev/null 2>&1; then
         echo "Erreur : python3 est requis sur l'hôte pour orchestrer la CLI LLM." >&2
         exit 1
+    fi
+
+    if [[ "${SKIP_TRIAGE}" == "1" && ( "${SKIP_LOGIC}" == "1" || "${force_skip_logic}" == "1" ) ]]; then
+        return 0
     fi
 
     local llm_args=(
@@ -648,7 +713,7 @@ run_llm_phases() {
     if [[ "${SKIP_TRIAGE}" == "1" ]]; then
         llm_args+=(--skip-triage)
     fi
-    if [[ "${SKIP_LOGIC}" == "1" ]]; then
+    if [[ "${SKIP_LOGIC}" == "1" || "${force_skip_logic}" == "1" ]]; then
         llm_args+=(--skip-logic)
     fi
     if [[ "${DRY_RUN_LLM}" == "1" ]]; then
@@ -708,7 +773,7 @@ fi
 if [[ "${SKIP_PHASE1}" != "1" ]]; then
     # Archiver les anciens rapports LLM/finaux avant un nouveau scan Phase 1 (P0-1)
     PREV_DIR="${OUT_DIR}/previous"
-    for stale_file in TRIAGE.md LOGIC_AUDIT.md AUDIT_REPORT.md AUDIT_REPORT.html; do
+    for stale_file in TRIAGE.md LOGIC_AUDIT.md logic-audit.json AUDIT_REPORT.md AUDIT_REPORT.html; do
         if [[ -f "${OUT_DIR}/${stale_file}" ]]; then
             mkdir -p "${PREV_DIR}"
             mv -f "${OUT_DIR}/${stale_file}" "${PREV_DIR}/${stale_file}"
@@ -789,8 +854,12 @@ if [[ "${HAS_LLM}" == "1" ]]; then
             sync_issue_db
         fi
     fi
+    USE_GUIDED_LOGIC=0
+    if [[ "${SKIP_LOGIC}" != "1" && "${DRY_RUN_LLM}" != "1" ]] && has_surface_endpoints; then
+        USE_GUIDED_LOGIC=1
+    fi
     LLM_RC=0
-    run_llm_phases || LLM_RC=$?
+    run_llm_phases "${USE_GUIDED_LOGIC}" || LLM_RC=$?
     if [[ "${LLM_RC}" -eq 130 ]]; then
         exit 130
     fi
@@ -800,6 +869,23 @@ if [[ "${HAS_LLM}" == "1" ]]; then
             echo "[ERR] Phase LLM en échec (code ${LLM_RC}) avec --require-llm actif." >&2
         else
             echo "[WARN] Phase LLM en échec (code ${LLM_RC}) ; --require-llm absent, poursuite vers la consolidation et le gate." >&2
+        fi
+    fi
+    if [[ "${USE_GUIDED_LOGIC}" == "1" ]]; then
+        LOGIC_RC=0
+        run_guided_logic_audit || LOGIC_RC=$?
+        if [[ "${LOGIC_RC}" -eq 130 ]]; then
+            exit 130
+        fi
+        if [[ "${LOGIC_RC}" -ne 0 ]]; then
+            LLM_FAILED=1
+            if [[ "${REQUIRE_LLM}" == "1" ]]; then
+                echo "[ERR] Revue logique métier guidée (D5) en échec (code ${LOGIC_RC}) avec --require-llm actif." >&2
+            else
+                echo "[WARN] Revue logique métier guidée (D5) en échec (code ${LOGIC_RC})." >&2
+            fi
+        else
+            sync_issue_db
         fi
     fi
     if [[ "${DRY_RUN_LLM}" != "1" ]]; then

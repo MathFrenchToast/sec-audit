@@ -194,6 +194,8 @@ def validate_trace(
     candidate: dict[str, Any],
     surface_data: dict[str, Any] | None,
     src_dir: Path,
+    *,
+    require_candidate_sink_match: bool = True,
 ) -> dict[str, Any]:
     """Deterministically validate a verification verdict's proof trace on disk (D4.4).
 
@@ -272,20 +274,27 @@ def validate_trace(
         elif role == "sink":
             sink_steps.append(clean_step)
 
-    # Sink step must match candidate (file, line ±5)
+    # Sink step validation: always require at least one valid sink step;
+    # when require_candidate_sink_match=True (D4), also enforce matching candidate (file, line ±5).
     cand_file = str(candidate.get("file") or "").strip().replace("\\", "/")
     cand_line = candidate.get("line")
-    sink_ok = False
-    for st in sink_steps:
-        if st["file"] == cand_file:
-            if not isinstance(cand_line, int) or cand_line <= 0 or abs(st["line"] - cand_line) <= TRACE_LINE_TOLERANCE:
-                sink_ok = True
-                break
-    if not sink_ok:
+    if require_candidate_sink_match:
+        sink_ok = False
+        for st in sink_steps:
+            if st["file"] == cand_file:
+                if not isinstance(cand_line, int) or cand_line <= 0 or abs(st["line"] - cand_line) <= TRACE_LINE_TOLERANCE:
+                    sink_ok = True
+                    break
+        if not sink_ok:
+            out["verdict"] = "UNCERTAIN"
+            out["downgrade_reason"] = (
+                f"étape sink absente ou incohérente avec le candidat ({cand_file}:{cand_line} ±{TRACE_LINE_TOLERANCE})"
+            )
+            out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
+            return out
+    elif not sink_steps:
         out["verdict"] = "UNCERTAIN"
-        out["downgrade_reason"] = (
-            f"étape sink absente ou incohérente avec le candidat ({cand_file}:{cand_line} ±{TRACE_LINE_TOLERANCE})"
-        )
+        out["downgrade_reason"] = "étape sink absente de la trace de preuve"
         out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
         return out
 

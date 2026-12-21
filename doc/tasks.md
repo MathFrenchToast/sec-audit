@@ -78,7 +78,11 @@ Fournir un outil d'audit de sécurité applicative **clé en main**, exécutable
   - `D3` : création de `src/sec_audit/candidates.py`, génération de `/opt/sec-audit/rules/rules-index.json` dans `Dockerfile`, séparation `detect` (findings-compact.json) vs `candidate` + `sink-inventory` (`candidates.json`, `coverage.json`, plafond priorisé `--max-candidates 400`).
   - `D4` : création de `src/sec_audit/verify.py` et `skills/03-verify-candidates.md` : validation déterministe des traces sur disque (anti-symlink/traversal, `entrée non inventoriée`), table pure `compute_contextual_severity()`, exécution parallèle par lots (`--llm-jobs 4`, 1 relance), migration SQLite `PRAGMA user_version = 2` (`verify_cache` différentiel).
   - Tests TDD (`tests/test_j4_d3_d4.py` : 53/53 tests OK, 0 warning) et run du banc `bench/RESULTS.md`.
-- [ ] **18. Jalons J5 à J7 (`D5`, `D7`, `D6`)**
-  - J5 (`D5`) : revue logique métier guidée par `surface.json` + résumé exécutif ≤ 10 lignes.
+- [x] **18. Jalon J5 : Revue de logique métier guidée par l'inventaire (`D5`)**
+  - Réécriture de `skills/02-business-logic.md` (checklist fermée 7 points par endpoint + passe transverse `global-config` + JSON structuré `sec-audit-logic` + garde-fous anti-injection).
+  - Création de `src/sec_audit/logic_audit.py` : priorisation 4 niveaux (`auth: absent` → `id_params` → écritures → reste), lots ≤ 10 endpoints regroupés par ressource, exécution parallèle (`--llm-jobs`, 1 relance, `--logic-time-budget`), passe `global-config`, cache différentiel SQLite (`verify_cache`), validation déterministe des traces et sévérité en contexte, export `logic-audit.json`, mise à jour `coverage.json`, fusion `category="logic"` dans `findings-compact.json` et synthèse courte `LOGIC_AUDIT.md` (≤ 10 lignes).
+  - Adaptation de `verify.py` (`require_candidate_sink_match`), `issue_db.py` (empreintes stables `llm-logic`/`llm-verify`, suivi multi-fichiers des traces, non auto-clôture des issues `logic`) et câblage dans `bin/sec-audit` (repli automatique si `surface.json` n'a pas d'endpoints).
+  - Tests TDD (`tests/test_j5_d5.py`) et mesure banc D0 (`bench/RESULTS.md`).
+- [ ] **19. Jalons J6 à J7 (`D7`, `D6`)**
   - J6 (`D7`) : nouveau rapport orienté détection avec carte de couverture obligatoire.
   - J7 (`D6.1`–`D6.4`) : nouvelles détections haute valeur (CI/CD, supply chain dépôt, reachability SCA déterministe, misconfigs framework).

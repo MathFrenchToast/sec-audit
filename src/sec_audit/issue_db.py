@@ -568,7 +568,12 @@ def sync_findings_to_db(
         counts = {"new": 0, "open": 0, "reopened": 0, "needs_recheck": 0, "fixed": 0, "suppressed_by_db": 0}
 
         for f in findings:
-            base_fp = compute_fingerprint(f)
+            pre_fp = (
+                str(f.get("fingerprint") or "").strip()
+                if str(f.get("scanner") or "") in ("llm-logic", "llm-verify")
+                else ""
+            )
+            base_fp = pre_fp or compute_fingerprint(f)
             occ = fp_occurrences[base_fp]
             fp_occurrences[base_fp] += 1
             fp = base_fp if occ == 0 else hashlib.sha256(f"{base_fp}#{occ}".encode("utf-8")).hexdigest()[:16]
@@ -580,6 +585,11 @@ def sync_findings_to_db(
 
             file_path = str(f.get("file") or "N/A")
             default_rel_files = [file_path] if file_path in current_hashes else []
+            for st in f.get("trace") or []:
+                if isinstance(st, dict) and st.get("file"):
+                    tf = str(st["file"])
+                    if tf in current_hashes and tf not in default_rel_files:
+                        default_rel_files.append(tf)
             default_rel_hashes = {rf: current_hashes[rf] for rf in default_rel_files if rf in current_hashes}
 
             prev = existing_issues.get(fp)
@@ -677,10 +687,23 @@ def sync_findings_to_db(
             f["triage_reason"] = triage_reason
             f["related_files"] = related_files
 
-        # Auto-close issues no longer present, ONLY for scanners that ran cleanly
+        # Auto-close issues no longer present, ONLY for deterministic scanners that ran cleanly.
+        # LLM logic/verify findings are non-deterministic: never auto-close when absent;
+        # mark NEEDS_RECHECK if any file in their evidence/trace chain changed (ADR-013 / D5).
         fixed_issues: list[dict[str, Any]] = []
         for fp, prev in existing_issues.items():
             if fp in seen_fps:
+                continue
+            if prev["category"] == "logic" or prev["scanner"] in ("llm-logic", "llm-verify"):
+                if prev["status"] in ACTIVE_STATUSES or prev["status"] in SUPPRESSED_STATUSES:
+                    rel_files_prev = json.loads(prev["related_files_json"] or "[]")
+                    saved_hashes_prev = json.loads(prev["related_hashes_json"] or "{}")
+                    if _related_files_changed(rel_files_prev, saved_hashes_prev, current_hashes):
+                        conn.execute(
+                            "UPDATE issues SET status = 'NEEDS_RECHECK', last_seen_at = ? WHERE fingerprint = ?",
+                            (now, fp),
+                        )
+                        counts["needs_recheck"] += 1
                 continue
             if prev["status"] not in ACTIVE_STATUSES:
                 continue
