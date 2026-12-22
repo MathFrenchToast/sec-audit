@@ -17,6 +17,7 @@ from sec_audit.candidates import (
     build_initial_coverage,
     classify_finding_profile,
 )
+from sec_audit.reachability import annotate_sca_reachability
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 ZAP_RISKCODE_MAP = {"3": "HIGH", "2": "MEDIUM", "1": "LOW", "0": "INFO"}
@@ -609,6 +610,9 @@ def build_compact_report(
         deduped = deduped_all
         candidate_list = []
 
+    # D6.3: deterministic SCA reachability before LLM (downgrades not_imported direct/dev deps to INFO)
+    sca_reachability_counts = annotate_sca_reachability(deduped, src_dir=src_dir)
+
     deduped.sort(
         key=lambda f: (
             SEVERITY_ORDER.get(f["severity"], 99),
@@ -636,6 +640,7 @@ def build_compact_report(
         "by_scanner": dict(by_scanner),
         "scanner_status": scanner_status,
         "files_in_error": files_in_error_map,
+        "sca_reachability": sca_reachability_counts,
     }
 
     if enable_d3:

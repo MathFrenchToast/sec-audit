@@ -86,8 +86,9 @@ Fournir un outil d'audit de sécurité applicative **clé en main**, exécutable
 - [x] **19. Jalon J6 : Nouveau rapport orienté détection (`D7`)**
   - Refonte de `src/sec_audit/render_report.py` (`AUDIT_REPORT.html` & `AUDIT_REPORT.md` 100 % autonomes, zéro CDN) : en-tête (confirmées par sévérité en contexte, durée/coût, couverture en une ligne), failles confirmées avec chemins de preuve cliquables et extraits de 3 lignes confinés/masqués (`redact_snippet`), section `À confirmer` (`UNCERTAIN`), regroupement déterministe des dépendances (« mettre à jour X vers Y ») + hygiène, **Carte de couverture obligatoire** (endpoints, langages sans règles, fichiers non parsés, exclusions, candidats coupés, lots LLM en échec), annexes `detect` filtrables et traçabilité scanners.
   - Passage de `--src-dir` depuis `bin/sec-audit` et tests TDD (`tests/test_j6_d7.py` : jeu complet + échappement XSS strict).
-- [ ] **20. Jalon J7 : Nouvelles détections haute valeur (`D6.1`–`D6.4`)**
-  - `D6.1` : pipelines CI/CD (GitHub Actions / Azure Pipelines).
-  - `D6.2` : supply chain dépôt (`package.json` hooks, `curl | sh`, digests images, registres alternatifs).
-  - `D6.3` : atteignabilité SCA déterministe avant LLM (`imported` / `not_imported` / `unknown`).
-  - `D6.4` : mauvaises configurations de frameworks (debug, CORS `*` + credentials, CSRF, cookies, secrets/JWT).
+- [x] **20. Jalon J7 : Nouvelles détections haute valeur (`D6.1`–`D6.4`)**
+  - `D6.1` : `rulesets/custom/cicd-security.yaml` — pipelines CI/CD GitHub Actions (`github.event.*` dans `run:`, `pull_request_target` + checkout PR, actions non épinglées par SHA) et Azure Pipelines (variables PR dans `script:`/`bash:`/`pwsh:`, tâches non épinglées).
+  - `D6.2` : `rulesets/custom/supply-chain.yaml` — hooks npm `preinstall`/`install`/`postinstall`, `curl/wget | sh/bash`, images Dockerfile non épinglées `@sha256:`, registres/index alternatifs (`.npmrc`, `pip.conf`, `--extra-index-url`).
+  - `D6.3` : `src/sec_audit/reachability.py` — atteignabilité SCA déterministe avant LLM (JS/TS, Python + alias PyPI, Java/Kotlin, Go, C# hors tests), rétrogradation `not_imported` en `INFO` (regroupé dans Hygiène en D7) et câblage dans `normalize.py`.
+  - `D6.4` : `rulesets/custom/framework-misconfig.yaml` — mode debug, CORS `*` + credentials, CSRF désactivé, cookies sans `Secure`/`HttpOnly`, secrets session/JWT codés en dur, vérification JWT désactivée et algorithme `none` (Express/NestJS, FastAPI/Django/Flask, Spring).
+  - Fixtures positives et négatives (`tests/fixtures/d6/{positive,negative}/`), validation `opengrep scan --validate`, tests TDD (`tests/test_j7_d6.py` : 68/68 OK) et mesure banc D0 (`bench/RESULTS.md`).

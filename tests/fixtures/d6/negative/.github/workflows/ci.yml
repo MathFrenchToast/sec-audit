@@ -1,0 +1,13 @@
+name: Safe CI
+on:
+  pull_request:
+    types: [opened]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@8f4b7f84864484a7bf31766abe9204da3cbe65b3
+      - run: echo "PR: $PR_TITLE"
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}

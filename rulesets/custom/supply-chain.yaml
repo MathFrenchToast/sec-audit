@@ -1,0 +1,83 @@
+rules:
+  # D6.2 — Supply chain du dépôt
+  - id: sec-audit.supply-chain.npm-lifecycle-scripts
+    languages: [json]
+    severity: WARNING
+    paths:
+      include:
+        - "**/package.json"
+    message: "Script de cycle de vie npm (`preinstall`/`install`/`postinstall`) détecté dans `package.json` (CWE-506) : vérifiez que cette commande exécutée automatiquement à l'installation est légitime et sûre."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-506: Embedded Malicious Code"
+    patterns:
+      - pattern-inside: |
+          {
+            ...,
+            "scripts": {
+              ...
+            },
+            ...
+          }
+      - pattern-either:
+          - pattern: '"preinstall": $CMD'
+          - pattern: '"install": $CMD'
+          - pattern: '"postinstall": $CMD'
+
+  - id: sec-audit.supply-chain.curl-wget-pipe-shell
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - "**/Dockerfile*"
+        - "**/*.dockerfile"
+        - "**/*.sh"
+        - "**/*.bash"
+    message: "Téléchargement distant directement pipé vers un interpréteur shell (`curl/wget | sh/bash`) (CWE-829) : téléchargez l'artefact, vérifiez son condensat SHA-256 avant exécution."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-829: Inclusion of Functionality from Untrusted Control Sphere"
+    pattern-regex: '(?i)\b(?:curl|wget)\b[^\n|;&]*\|\s*(?:sudo\s+)?(?:env\s+)?(?:ba|z|da|a)?sh\b'
+
+  - id: sec-audit.supply-chain.dockerfile-unpinned-base-image
+    languages: [generic]
+    severity: WARNING
+    paths:
+      include:
+        - "**/Dockerfile*"
+        - "**/*.dockerfile"
+    message: "Image de base Dockerfile non épinglée par digest immuable `@sha256:...` (CWE-829) : un tag mutable peut être modifié côté registre."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-829: Inclusion of Functionality from Untrusted Control Sphere"
+    patterns:
+      - pattern-regex: '(?im)^\s*FROM\s+(?:--platform=\S+\s+)?(?!(?:scratch)\b)([a-z0-9._/-]+(?::[a-zA-Z0-9._-]+))(?:\s+AS\s+\S+)?\s*$'
+      - pattern-not-regex: '@sha256:[0-9a-fA-F]{64}'
+
+  - id: sec-audit.supply-chain.alt-package-registry
+    languages: [generic]
+    severity: WARNING
+    paths:
+      include:
+        - "**/.npmrc"
+        - "**/pip.conf"
+        - "**/pip.ini"
+        - "**/requirements*.txt"
+        - "**/Dockerfile*"
+        - "**/*.sh"
+    message: "Registre ou index de paquets alternatif détecté (CWE-829 / dependency confusion) : vérifiez que ce miroir est interne, authentifié et approuvé."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-829: Inclusion of Functionality from Untrusted Control Sphere"
+    patterns:
+      - pattern-either:
+          - pattern-regex: '(?im)^\s*(?:@[a-z0-9._-]+:)?registry\s*=\s*https?://(?!registry\.npmjs\.org(?:/|$))\S+'
+          - pattern-regex: '(?im)(?:--extra-index-url|--index-url|^\s*(?:extra-)?index-url\s*=)\s*https?://(?!pypi\.org/simple(?:/|$)|pypi\.python\.org/simple(?:/|$))\S+'

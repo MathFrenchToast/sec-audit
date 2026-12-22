@@ -1,0 +1,12 @@
+trigger: none
+pr:
+  branches:
+    include: [ main ]
+
+steps:
+  - task: NodeTool@0.200.0
+    inputs:
+      versionSpec: '20.x'
+  - script: echo "Branch $SOURCE_BRANCH"
+    env:
+      SOURCE_BRANCH: $(System.PullRequest.SourceBranch)

@@ -6,8 +6,8 @@ Il combine :
 1. **Une phase déterministe conteneurisée (0 token, ~2 à 5 min)** :
    * **Gitleaks** (`git` / `dir` avec `--redact`) → secrets dans l'historique ou les fichiers, sans jamais exposer la valeur brute.
    * **Trivy** (`vuln,misconfig,license` + **SBOM CycloneDX**) → CVE dépendances, IaC (Dockerfile, Terraform, Kubernetes), licences et SBOM prêt pour la conformité CRA.
-   * **Opengrep** (`opengrep-rules` filtré sécurité + `rulesets/custom/`) → SAST multi-langages hors ligne.
-   * **Normaliseur SARIF + Générateur HTML autonome** → `findings-compact.json` (optimisé LLM), rapports `.sarif`, `sbom.cdx.json`, `SUMMARY.md` et `audit-report.html` (zéro CDN).
+   * **Opengrep** (`opengrep-rules` filtré sécurité + règles custom haute valeur : CWE-532 logs, anti-injection de prompt CWE-1427, **pipelines CI/CD** GitHub Actions/Azure, **supply chain dépôt**, **misconfigs frameworks**) → SAST multi-langages hors ligne.
+   * **Normaliseur SARIF + Atteignabilité SCA déterministe (`D6.3`) + Générateur HTML autonome (`D7`)** → `findings-compact.json` (CVE directes/dev non importées rétrogradées en `INFO` / hygiène avant LLM), `surface.json`, `candidates.json`, `coverage.json`, rapports `.sarif`, `sbom.cdx.json`, `SUMMARY.md` et `audit-report.html` (zéro CDN).
 2. **Une phase agentique structurée (LLM via skills, parallèle et cachée en SQLite)** :
    * [skills/03-verify-candidates.md](skills/03-verify-candidates.md) → vérification parallèle des candidats D4 avec validation de trace sur disque → `verified-candidates.json`.
    * [skills/01-triage-sast.md](skills/01-triage-sast.md) → triage Vrai/Faux positif et reachability CVE → `TRIAGE.md`.

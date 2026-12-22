@@ -1,0 +1,255 @@
+rules:
+  # D6.4 — Mauvaises configurations de frameworks (Express/NestJS, FastAPI/Django/Flask, Spring)
+
+  # 1. Mode debug activé
+  - id: sec-audit.framework.python-debug-enabled
+    languages: [python]
+    severity: WARNING
+    message: "Mode debug activé en Python (CWE-489) : expose les traces d'erreur détaillées ou un débogueur interactif si déployé en production."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-489: Active Debug Code"
+    pattern-either:
+      - pattern: DEBUG = True
+      - pattern: $APP.run(..., debug=True, ...)
+      - pattern: FastAPI(..., debug=True, ...)
+
+  - id: sec-audit.framework.spring-debug-enabled
+    languages: [generic]
+    severity: WARNING
+    paths:
+      include:
+        - "**/application*.yml"
+        - "**/application*.yaml"
+        - "**/application*.properties"
+    message: "Mode debug ou exposition complète d'Actuator détecté dans la configuration Spring Boot (CWE-489 / CWE-200)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-489: Active Debug Code"
+    pattern-either:
+      - pattern-regex: '(?im)^\s*debug\s*[:=]\s*true\s*$'
+      - pattern-regex: '(?im)^\s*(?:management\.endpoints\.web\.exposure\.include\s*=\s*\*|include\s*:\s*[''"]?\*[''"]?\s*$)'
+
+  # 2. CORS * avec credentials
+  - id: sec-audit.framework.js-cors-wildcard-credentials
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Configuration CORS permissive (`origin: '*'` ou `origin: true` avec `credentials: true`) (CWE-942) : autorise tout domaine tiers à effectuer des requêtes authentifiées."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+    pattern-either:
+      - pattern: |
+          cors({ ..., origin: "*", ..., credentials: true, ... })
+      - pattern: |
+          cors({ ..., credentials: true, ..., origin: "*", ... })
+      - pattern: |
+          cors({ ..., origin: true, ..., credentials: true, ... })
+      - pattern: |
+          cors({ ..., credentials: true, ..., origin: true, ... })
+      - pattern: |
+          $APP.enableCors({ ..., origin: "*", ..., credentials: true, ... })
+      - pattern: |
+          $APP.enableCors({ ..., credentials: true, ..., origin: "*", ... })
+      - pattern: |
+          $APP.enableCors({ ..., origin: true, ..., credentials: true, ... })
+
+  - id: sec-audit.framework.python-cors-wildcard-credentials
+    languages: [python]
+    severity: ERROR
+    message: "Configuration CORS permissive en Python (`allow_origins=['*']` avec `allow_credentials=True`) (CWE-942)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+    pattern-either:
+      - pattern: |
+          $APP.add_middleware(CORSMiddleware, ..., allow_origins=["*"], ..., allow_credentials=True, ...)
+      - pattern: |
+          $APP.add_middleware(CORSMiddleware, ..., allow_credentials=True, ..., allow_origins=["*"], ...)
+
+  - id: sec-audit.framework.spring-cors-wildcard-credentials
+    languages: [java]
+    severity: ERROR
+    message: "Configuration CORS Spring permissive (`allowedOrigins(\"*\")` ou `allowedOriginPatterns(\"*\")` avec `allowCredentials(true)`) (CWE-942)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+    pattern-either:
+      - pattern: |
+          $REG.allowedOrigins("*").allowCredentials(true)
+      - pattern: |
+          $REG.allowedOriginPatterns("*").allowCredentials(true)
+      - pattern: |
+          $REG.allowCredentials(true).allowedOrigins("*")
+
+  # 3. CSRF désactivé
+  - id: sec-audit.framework.spring-csrf-disabled
+    languages: [java]
+    severity: ERROR
+    message: "Protection CSRF explicitement désactivée dans Spring Security (CWE-352) : vérifiez que l'application est strictement stateless (sans cookie de session)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-352: Cross-Site Request Forgery (CSRF)"
+    pattern-either:
+      - pattern: $HTTP.csrf().disable()
+      - pattern: $HTTP.csrf($C -> $C.disable())
+      - pattern: $HTTP.csrf(AbstractHttpConfigurer::disable)
+
+  - id: sec-audit.framework.django-csrf-exempt
+    languages: [python]
+    severity: WARNING
+    message: "Décorateur `@csrf_exempt` détecté (CWE-352) : la vue désactive la protection CSRF Django."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-352: Cross-Site Request Forgery (CSRF)"
+    pattern: |
+      @csrf_exempt
+      def $VIEW(...):
+        ...
+
+  # 4. Cookies de session sans Secure, HttpOnly ou SameSite
+  - id: sec-audit.framework.js-insecure-session-cookie
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: "Cookie de session configuré avec `httpOnly: false` ou `secure: false` (CWE-614 / CWE-1004)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-614: Sensitive Cookie in HTTPS Session Without 'Secure' Attribute"
+        - "CWE-1004: Sensitive Cookie Without 'HttpOnly' Flag"
+    pattern-either:
+      - pattern: |
+          session({ ..., cookie: { ..., httpOnly: false, ... }, ... })
+      - pattern: |
+          session({ ..., cookie: { ..., secure: false, ... }, ... })
+      - pattern: |
+          $RES.cookie($NAME, $VAL, { ..., httpOnly: false, ... })
+      - pattern: |
+          $RES.cookie($NAME, $VAL, { ..., secure: false, ... })
+
+  - id: sec-audit.framework.python-insecure-cookie
+    languages: [python]
+    severity: WARNING
+    message: "Cookie de session ou applicatif configuré sans `Secure` ou sans `HttpOnly` en Python (CWE-614 / CWE-1004)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-614: Sensitive Cookie in HTTPS Session Without 'Secure' Attribute"
+        - "CWE-1004: Sensitive Cookie Without 'HttpOnly' Flag"
+    pattern-either:
+      - pattern: SESSION_COOKIE_SECURE = False
+      - pattern: SESSION_COOKIE_HTTPONLY = False
+      - pattern: CSRF_COOKIE_SECURE = False
+      - pattern: $RESP.set_cookie(..., httponly=False, ...)
+      - pattern: $RESP.set_cookie(..., secure=False, ...)
+
+  # 5. Secret de session ou de JWT codé en dur
+  - id: sec-audit.framework.js-hardcoded-session-jwt-secret
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Secret de session ou de signature JWT codé en dur en littéral (CWE-798) : chargez le secret depuis une variable d'environnement ou un gestionnaire de secrets."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-798: Use of Hard-coded Credentials"
+    pattern-either:
+      - pattern: |
+          session({ ..., secret: "...", ... })
+      - pattern: |
+          jwt.sign($PAYLOAD, "...", ...)
+      - pattern: |
+          jwt.verify($TOKEN, "...", ...)
+
+  - id: sec-audit.framework.python-hardcoded-secret-key
+    languages: [python]
+    severity: ERROR
+    message: "Clé secrète applicative (`SECRET_KEY` / `secret_key`) codée en dur en littéral (CWE-798) : chargez-la depuis l'environnement."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-798: Use of Hard-coded Credentials"
+    patterns:
+      - pattern-either:
+          - pattern: SECRET_KEY = "$VAL"
+          - pattern: $APP.secret_key = "$VAL"
+      - metavariable-regex:
+          metavariable: $VAL
+          regex: '.{4,}'
+
+  # 6. Vérification de signature JWT désactivée
+  - id: sec-audit.framework.python-jwt-verify-disabled
+    languages: [python]
+    severity: ERROR
+    message: "Vérification de signature JWT désactivée (`verify_signature: False` / `verify=False`) (CWE-347) : tout jeton forgé est accepté."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-347: Improper Verification of Cryptographic Signature"
+    pattern-either:
+      - pattern: |
+          jwt.decode(..., options={..., "verify_signature": False, ...}, ...)
+      - pattern: |
+          jwt.decode(..., verify=False, ...)
+
+  - id: sec-audit.framework.java-jwt-unsigned-parse
+    languages: [java]
+    severity: ERROR
+    message: "Parsing JWT sans vérification de signature (`parseClaimsJwt` / `parse` au lieu de `parseClaimsJws` / `parseSignedClaims`) (CWE-347)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-347: Improper Verification of Cryptographic Signature"
+    pattern-either:
+      - pattern: $PARSER.parseClaimsJwt($TOKEN)
+      - pattern: $PARSER.parsePlaintextJwt($TOKEN)
+
+  # 7. Algorithme JWT `none`
+  - id: sec-audit.framework.js-jwt-alg-none
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Algorithme JWT `none` autorisé ou utilisé (CWE-327 / CWE-347) : permet de forger un jeton non signé."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+        - "CWE-347: Improper Verification of Cryptographic Signature"
+    pattern-either:
+      - pattern: |
+          jwt.sign($PAYLOAD, $KEY, { ..., algorithm: "none", ... })
+      - pattern: |
+          jwt.verify($TOKEN, $KEY, { ..., algorithms: [..., "none", ...], ... })
+
+  - id: sec-audit.framework.python-jwt-alg-none
+    languages: [python]
+    severity: ERROR
+    message: "Algorithme JWT `none` autorisé ou utilisé en Python (CWE-327 / CWE-347)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+        - "CWE-347: Improper Verification of Cryptographic Signature"
+    pattern-either:
+      - pattern: jwt.decode(..., algorithms=[..., "none", ...], ...)
+      - pattern: jwt.encode(..., algorithm="none", ...)

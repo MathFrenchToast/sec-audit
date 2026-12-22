@@ -1,0 +1,116 @@
+rules:
+  # D6.1 — GitHub Actions (languages: [generic] pour éviter les erreurs du parseur YAML sur ${{ ... }} non quoté)
+  - id: sec-audit.cicd.gha-script-injection
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - ".github/workflows/*.yml"
+        - ".github/workflows/*.yaml"
+        - "**/.github/workflows/*.yml"
+        - "**/.github/workflows/*.yaml"
+    message: "Injection de script GitHub Actions (CWE-94) : une donnée non fiable `github.event.*` est interpolée directement dans `run:`. Passez cette expression via une variable d'environnement `env:`."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-94: Improper Control of Generation of Code ('Code Injection')"
+      owasp:
+        - "A03:2021 - Injection"
+      references:
+        - "https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions"
+    pattern-regex: '(?m)^\s*-?\s*run\s*:(?:[^\n]*\$\{\{\s*github\.event\.(?:pull_request\.(?:title|body|head\.ref|head\.label)|issue\.(?:title|body)|comment\.body|review\.body|review_comment\.body|discussion\.(?:title|body)|commits\[[^\]]*\]\.message|head_commit\.message|pages\[[^\]]*\]\.page_name|workflow_run\.head_branch)\b[^}]*\}\}|\s*[|>][-+]?\s*\n(?:[ \t]+(?!(?:env|with|if|uses|name|id|shell|working-directory)\s*:)[^\n]*\n)*?[ \t]+(?!(?:env|with|if|uses|name|id)\s*:)[^\n]*\$\{\{\s*github\.event\.(?:pull_request\.(?:title|body|head\.ref|head\.label)|issue\.(?:title|body)|comment\.body|review\.body|review_comment\.body|discussion\.(?:title|body)|commits\[[^\]]*\]\.message|head_commit\.message|pages\[[^\]]*\]\.page_name|workflow_run\.head_branch)\b[^}]*\}\})'
+
+  - id: sec-audit.cicd.gha-pull-request-target-checkout
+    languages: [generic]
+    severity: ERROR
+    paths:
+      include:
+        - ".github/workflows/*.yml"
+        - ".github/workflows/*.yaml"
+        - "**/.github/workflows/*.yml"
+        - "**/.github/workflows/*.yaml"
+    message: "Workflow `pull_request_target` combiné à un checkout de la tête de la PR (CWE-829) : un fork externe peut exécuter du code arbitraire avec accès aux secrets du dépôt. Utilisez `pull_request` ou ne faites jamais de checkout du code PR."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-829: Inclusion of Functionality from Untrusted Control Sphere"
+      references:
+        - "https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions"
+    pattern-regex: '(?s)\bpull_request_target\b.*?\buses\s*:\s*[''"]?actions/checkout@[^\n]+.*?\bref\s*:\s*[^\n]*(?:github\.event\.pull_request\.head|github\.head_ref)'
+
+  - id: sec-audit.cicd.gha-unpinned-action
+    languages: [generic]
+    severity: WARNING
+    paths:
+      include:
+        - ".github/workflows/*.yml"
+        - ".github/workflows/*.yaml"
+        - "**/.github/workflows/*.yml"
+        - "**/.github/workflows/*.yaml"
+    message: "Action GitHub tierce non épinglée par commit SHA complet (CWE-829) : un tag mutable (`@v4`, `@main`) peut être détourné. Épinglez sur un SHA-1 de 40 caractères hexadécimaux."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-829: Inclusion of Functionality from Untrusted Control Sphere"
+      references:
+        - "https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions"
+    pattern-regex: '(?m)^\s*-?\s*uses\s*:\s*[''"]?[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@(?![0-9a-fA-F]{40}(?:[\s#''"]|$))[^\s#''"]+'
+
+  # D6.1 — Azure Pipelines
+  - id: sec-audit.cicd.azdo-script-injection
+    languages: [yaml]
+    severity: ERROR
+    paths:
+      include:
+        - "**/azure-pipelines*.yml"
+        - "**/azure-pipelines*.yaml"
+        - "**/.azure-pipelines/*.yml"
+        - "**/.azure-pipelines/*.yaml"
+    message: "Injection de script Azure Pipelines (CWE-94) : une variable PR non fiable (`$(System.PullRequest.*)` / `$(Build.SourceVersionMessage)`) est interpolée directement dans un bloc script. Passez-la via `env:`."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-94: Improper Control of Generation of Code ('Code Injection')"
+      references:
+        - "https://learn.microsoft.com/en-us/azure/devops/pipelines/security/overview"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              script: $CMD
+          - pattern: |
+              bash: $CMD
+          - pattern: |
+              pwsh: $CMD
+          - pattern: |
+              powershell: $CMD
+      - metavariable-regex:
+          metavariable: $CMD
+          regex: '(?s).*\$\((?:System\.PullRequest\.(?:SourceBranch|SourceRepositoryURI|SourceCommitId|PullRequestNumber)|Build\.(?:SourceBranchName|SourceVersionMessage))\)\s*.*'
+
+  - id: sec-audit.cicd.azdo-unpinned-task
+    languages: [yaml]
+    severity: WARNING
+    paths:
+      include:
+        - "**/azure-pipelines*.yml"
+        - "**/azure-pipelines*.yaml"
+        - "**/.azure-pipelines/*.yml"
+        - "**/.azure-pipelines/*.yaml"
+    message: "Tâche Azure Pipelines non épinglée sur une version complète (`$TASK`) (CWE-829) : utilisez `major.minor.patch` (ex. `NodeTool@0.200.0`) au lieu d'une version majeure flottante."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-829: Inclusion of Functionality from Untrusted Control Sphere"
+      references:
+        - "https://learn.microsoft.com/en-us/azure/devops/pipelines/security/overview"
+    patterns:
+      - pattern: |
+          task: $TASK
+      - metavariable-regex:
+          metavariable: $TASK
+          regex: '^[A-Za-z0-9_.-]+@[0-9]+$'

