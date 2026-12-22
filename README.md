@@ -165,7 +165,7 @@ Ouvrez `.audit-report/AUDIT_REPORT.html` dans n'importe quel navigateur (aucune 
 | `TRIAGE.md` & `LOGIC_AUDIT.md` | Triage Phase 2 et synthèse exécutive courte Phase 3 (≤ 10 lignes + tableau de constats, liés au `run_id` courant ; versions précédentes archivées dans `previous/`). |
 | `llm-metrics.json` | Suivi des tokens (`input`/`output`/`cache`/`total`), durées, coûts et `conversation_id` (utilisé par `--resume`). |
 | `sec-audit.db` & `issues-state.json` | Base SQLite locale + export JSON du suivi d'issues (historique des runs, empreintes, hashs multi-fichiers, statuts `NEW`/`FIXED`/`FALSE_POSITIVE`). |
-| `AUDIT_REPORT.md` & `AUDIT_REPORT.html` | Rapport final consolidé avec bandeau Delta + traçabilité scanners + encart tokens/durée/coût. |
+| `AUDIT_REPORT.md` & `AUDIT_REPORT.html` | Rapport final orienté détection (en-tête sévérité en contexte + couverture en 1 ligne, failles confirmées avec chemins de preuve cliquables, section `À confirmer`, regroupement des mises à jour SCA + hygiène, **carte de couverture obligatoire**, annexes `detect` et traçabilité). |
 | `.gitignore` | Créé automatiquement (`*`) dans `.audit-report/` pour éviter tout commit accidentel. |
 
 ---

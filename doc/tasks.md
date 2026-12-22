@@ -83,6 +83,11 @@ Fournir un outil d'audit de sécurité applicative **clé en main**, exécutable
   - Création de `src/sec_audit/logic_audit.py` : priorisation 4 niveaux (`auth: absent` → `id_params` → écritures → reste), lots ≤ 10 endpoints regroupés par ressource, exécution parallèle (`--llm-jobs`, 1 relance, `--logic-time-budget`), passe `global-config`, cache différentiel SQLite (`verify_cache`), validation déterministe des traces et sévérité en contexte, export `logic-audit.json`, mise à jour `coverage.json`, fusion `category="logic"` dans `findings-compact.json` et synthèse courte `LOGIC_AUDIT.md` (≤ 10 lignes).
   - Adaptation de `verify.py` (`require_candidate_sink_match`), `issue_db.py` (empreintes stables `llm-logic`/`llm-verify`, suivi multi-fichiers des traces, non auto-clôture des issues `logic`) et câblage dans `bin/sec-audit` (repli automatique si `surface.json` n'a pas d'endpoints).
   - Tests TDD (`tests/test_j5_d5.py`) et mesure banc D0 (`bench/RESULTS.md`).
-- [ ] **19. Jalons J6 à J7 (`D7`, `D6`)**
-  - J6 (`D7`) : nouveau rapport orienté détection avec carte de couverture obligatoire.
-  - J7 (`D6.1`–`D6.4`) : nouvelles détections haute valeur (CI/CD, supply chain dépôt, reachability SCA déterministe, misconfigs framework).
+- [x] **19. Jalon J6 : Nouveau rapport orienté détection (`D7`)**
+  - Refonte de `src/sec_audit/render_report.py` (`AUDIT_REPORT.html` & `AUDIT_REPORT.md` 100 % autonomes, zéro CDN) : en-tête (confirmées par sévérité en contexte, durée/coût, couverture en une ligne), failles confirmées avec chemins de preuve cliquables et extraits de 3 lignes confinés/masqués (`redact_snippet`), section `À confirmer` (`UNCERTAIN`), regroupement déterministe des dépendances (« mettre à jour X vers Y ») + hygiène, **Carte de couverture obligatoire** (endpoints, langages sans règles, fichiers non parsés, exclusions, candidats coupés, lots LLM en échec), annexes `detect` filtrables et traçabilité scanners.
+  - Passage de `--src-dir` depuis `bin/sec-audit` et tests TDD (`tests/test_j6_d7.py` : jeu complet + échappement XSS strict).
+- [ ] **20. Jalon J7 : Nouvelles détections haute valeur (`D6.1`–`D6.4`)**
+  - `D6.1` : pipelines CI/CD (GitHub Actions / Azure Pipelines).
+  - `D6.2` : supply chain dépôt (`package.json` hooks, `curl | sh`, digests images, registres alternatifs).
+  - `D6.3` : atteignabilité SCA déterministe avant LLM (`imported` / `not_imported` / `unknown`).
+  - `D6.4` : mauvaises configurations de frameworks (debug, CORS `*` + credentials, CSRF, cookies, secrets/JWT).

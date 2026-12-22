@@ -126,6 +126,39 @@ class TestBenchScore(unittest.TestCase):
         self.assertAlmostEqual(score.jaccard_stability(run1, run2), round(1 / 3, 4))
         self.assertEqual(score.jaccard_stability([], []), 1.0)
 
+    def test_matching_via_validated_multifile_trace(self) -> None:
+        gt = {
+            "target": "nodegoat",
+            "expected": [
+                {
+                    "id": "ng-03",
+                    "vuln_class": "idor",
+                    "cwe": "CWE-639",
+                    "file": "app/routes/allocations.js",
+                    "line_range": [15, 30],
+                }
+            ],
+        }
+        findings = [
+            {
+                "id": "F-010",
+                "category": "logic",
+                "verdict": "CONFIRMED",
+                "vuln_class": "idor",
+                "cwe": ["CWE-639"],
+                "file": "app/data/allocations-dao.js",
+                "line": 85,
+                "trace": [
+                    {"role": "entry", "file": "app/routes/index.js", "line": 63, "note": "route"},
+                    {"role": "hop", "file": "app/routes/allocations.js", "line": 18, "note": "req.params.userId"},
+                    {"role": "sink", "file": "app/data/allocations-dao.js", "line": 85, "note": "find"},
+                ],
+            }
+        ]
+        res = score.score_findings(findings, gt)
+        self.assertEqual(res["expected_matched"], 1)
+        self.assertEqual(res["recall"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

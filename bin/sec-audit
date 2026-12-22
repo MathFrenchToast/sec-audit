@@ -401,6 +401,7 @@ run_finalize() {
         fi
         PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.render_report \
             --out-dir "${OUT_DIR}" \
+            --src-dir "${TARGET_REPO}" \
             --project-name "${PROJECT_NAME}" \
             --final
         return 0
@@ -425,6 +426,7 @@ run_finalize() {
 }
 
 sync_issue_db() {
+    local same_run="${1:-0}"
     if command -v python3 >/dev/null 2>&1 && [[ -d "${TOOL_ROOT}/src/sec_audit" ]] && [[ -f "${OUT_DIR}/findings-compact.json" ]]; then
         local sync_args=(
             --db "${DB_PATH}"
@@ -435,9 +437,13 @@ sync_issue_db() {
         if [[ "${NO_GITIGNORE}" == "1" ]]; then
             sync_args+=(--no-gitignore)
         fi
+        if [[ "${same_run}" == "1" ]]; then
+            sync_args+=(--same-run)
+        fi
         PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.issue_db sync "${sync_args[@]}"
         PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.render_report \
             --out-dir "${OUT_DIR}" \
+            --src-dir "${TARGET_REPO}" \
             --project-name "${PROJECT_NAME}"
     fi
 }
@@ -523,6 +529,7 @@ run_dast_zap() {
                 --project-name "${PROJECT_NAME}"
             PYTHONPATH="${TOOL_ROOT}/src" python3 -m sec_audit.render_report \
                 --out-dir "${OUT_DIR}" \
+                --src-dir "${TARGET_REPO}" \
                 --project-name "${PROJECT_NAME}"
         fi
     fi
@@ -851,7 +858,7 @@ if [[ "${HAS_LLM}" == "1" ]]; then
         if [[ "${VERIFY_RC}" -ne 0 ]]; then
             echo "[WARN] Vérification parallèle des candidats (D4) en échec (code ${VERIFY_RC})." >&2
         else
-            sync_issue_db
+            sync_issue_db 1
         fi
     fi
     USE_GUIDED_LOGIC=0
@@ -885,7 +892,7 @@ if [[ "${HAS_LLM}" == "1" ]]; then
                 echo "[WARN] Revue logique métier guidée (D5) en échec (code ${LOGIC_RC})." >&2
             fi
         else
-            sync_issue_db
+            sync_issue_db 1
         fi
     fi
     if [[ "${DRY_RUN_LLM}" != "1" ]]; then

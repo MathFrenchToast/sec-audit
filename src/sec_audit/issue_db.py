@@ -491,6 +491,7 @@ def sync_findings_to_db(
     src_dir: Path | None = None,
     project_name: str | None = None,
     respect_gitignore: bool = True,
+    reuse_run: bool = False,
 ) -> dict[str, Any]:
     """Synchronize `<out_dir>/findings-compact.json` with SQLite DB, compute delta, and export JSON state."""
     compact_path = out_dir / "findings-compact.json"
@@ -544,11 +545,19 @@ def sync_findings_to_db(
         else:
             core_security_changed = any(is_core_security_path(p) for p in changed_files)
 
-        cur = conn.execute(
-            "INSERT INTO runs (created_at, project, git_commit, scanners_json, total_findings) VALUES (?, ?, ?, ?, ?)",
-            (now, project, git_commit, json.dumps(scanner_status, sort_keys=True), len(findings)),
-        )
-        run_id = int(cur.lastrowid)
+        latest_row = conn.execute("SELECT run_id FROM runs ORDER BY run_id DESC LIMIT 1").fetchone()
+        if reuse_run and latest_row is not None:
+            run_id = int(latest_row["run_id"])
+            conn.execute(
+                "UPDATE runs SET total_findings = ?, scanners_json = ? WHERE run_id = ?",
+                (len(findings), json.dumps(scanner_status, sort_keys=True), run_id),
+            )
+        else:
+            cur = conn.execute(
+                "INSERT INTO runs (created_at, project, git_commit, scanners_json, total_findings) VALUES (?, ?, ?, ?, ?)",
+                (now, project, git_commit, json.dumps(scanner_status, sort_keys=True), len(findings)),
+            )
+            run_id = int(cur.lastrowid)
 
         # Refresh file_hashes snapshot
         if current_hashes:
@@ -1251,6 +1260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_sync.add_argument("--src-dir", type=Path, default=None)
     p_sync.add_argument("--project-name", type=str, default=None)
     p_sync.add_argument("--no-gitignore", action="store_true", help="Do not exclude .gitignore files from hashing")
+    p_sync.add_argument("--same-run", action="store_true", help="Update the latest run_id in place instead of creating a new run")
 
     p_list = sub.add_parser("list", help="List tracked issues in SQLite DB")
     p_list.add_argument("--db", type=Path, required=True)
@@ -1283,6 +1293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             src_dir=args.src_dir,
             project_name=args.project_name,
             respect_gitignore=not args.no_gitignore,
+            reuse_run=args.same_run,
         )
         print(
             f"[db] Run #{delta['run_id']} synchronisé ({delta['db_path']}) : "

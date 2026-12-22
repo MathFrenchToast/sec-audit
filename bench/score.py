@@ -143,14 +143,22 @@ def matches_expectation(
     expected: dict[str, Any],
     tolerance: int = LINE_TOLERANCE_DEFAULT,
 ) -> bool:
-    """Return True if a finding matches an expected ground-truth vulnerability."""
-    f_path = normalize_rel_path(str(finding.get("file") or ""))
-    e_path = normalize_rel_path(str(expected.get("file") or ""))
-    if not f_path or f_path != e_path:
-        return False
+    """Return True if a finding (or any step in its validated proof trace) matches an expected vulnerability."""
     if not is_class_or_cwe_compatible(finding, expected):
         return False
-    return is_line_in_range(finding.get("line"), expected.get("line_range"), tolerance=tolerance)
+    e_path = normalize_rel_path(str(expected.get("file") or ""))
+    if not e_path:
+        return False
+    f_path = normalize_rel_path(str(finding.get("file") or ""))
+    if f_path == e_path and is_line_in_range(finding.get("line"), expected.get("line_range"), tolerance=tolerance):
+        return True
+    for step in finding.get("trace") or []:
+        if not isinstance(step, dict):
+            continue
+        st_path = normalize_rel_path(str(step.get("file") or ""))
+        if st_path == e_path and is_line_in_range(step.get("line"), expected.get("line_range"), tolerance=tolerance):
+            return True
+    return False
 
 
 def is_confirmed_finding(finding: dict[str, Any]) -> bool:
