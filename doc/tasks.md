@@ -104,5 +104,47 @@ Fournir un outil d'audit de sécurité applicative **clé en main**, exécutable
   - **R4** : option globale `--time-budget DUR` dans `bin/sec-audit` partagée entre D4 et D5, alignement de la durée cible (`15–45 min`) dans `doc/brief-detection.md` et `doc/adr.md`.
   - **R7 (C# / .NET, strictement additif)** : `rulesets/inventory/dotnet-aspnet.yaml` (Minimal APIs + MVC + `[Authorize]`/`[AllowAnonymous]`), sinks C# dans `rulesets/inventory/sinks.yaml`, 4 règles ASP.NET Core dans `rulesets/custom/framework-misconfig.yaml`, support `surface.py` + fixtures `tests/fixtures/inventory/dotnet-aspnet/` + bandeau d'alerte en tête de rapport pour toute stack applicative non couverte.
   - **R11** : `spring-csrf-disabled` exclut `SessionCreationPolicy.STATELESS`, regroupement par fichier des règles d'épinglage en Hygiène (`group_pinning_hygiene`), top-10 règles dans `bench/run_bench.py`, faille CI/CD réelle dans la vérité terrain (`syn-05`).
-  - Tests TDD dédiés (`tests/test_p2_and_dotnet.py` : 80/80 OK avec `-W error::ResourceWarning`).
+  - Tests TDD dédiés (`tests/test_p2_and_dotnet.py` : 81/81 OK avec `-W error::ResourceWarning`).
+- [x] **Vague 2 bis — Correctifs issus du retour de validation (`eb1a624`) & mesures live**
+  - **R6 (Point 1)** : suppression totale des liens physiques (`os.link`) dans `sanitize_workspace.py` → copies indépendantes en lecture seule (`0o444`), et masquage ligne à ligne `redact_snippet()` appliqué à **tous les fichiers texte** (≤ 2 Mo), même non signalés par Gitleaks.
+  - **R5 (Point 5)** : durcissement déterministe de `role: "mitigation"` dans `verify.py` (refus des fichiers de documentation/markdown/texte/lockfiles/tests, lignes vides, purs commentaires et prose sans jeton de code).
+  - **R7 (Point 4)** : extension d'ASP.NET Core (`dotnet-aspnet.yaml` + `surface.py` + `tests/fixtures/inventory/dotnet-aspnet/AdminController.cs` et `Program.cs`) validée via Opengrep 2.2.0 dans Docker : `[Route("api/[controller]")]` + routes relatives, `[Authorize]` hérité de la classe (avec surcharge `[AllowAnonymous]`), actions `public async Task<...>`, et `MapGroup("/api/v1").RequireAuthorization()`.
+  - **R2 (Point 3)** : colonne **« Rappel si tout vérifié »** (plafond avec candidats non vérifiés) et section **« Santé LLM & Vérification »** ajoutées à `bench/score.py` et `bench/run_bench.py` ; étiquetage honnête `pré-adj. agent` sur `bench/adjudication/nodegoat.json` et `smoke-test-agent-authored` sur `synthetic-app`.
+  - **Mineurs (R11)** : déduplication sur `(file, line)` entre `sec-audit.cicd.gha-unpinned-action` et `third-party-action-not-pinned-to-commit-sha` (-43 doublons sur `crapi`) ; resserrement de `prompt-injection-comments.yaml` (14 → 0 FP sur `juice-shop`).
+  - **Section benchmark ajoutée au `README.md`** avec liens vers les dépôts cibles épinglés, les vérités terrain et les mesures actuelles.
 - [ ] **Vague 3 (Priorité 3, à valider)** : `R8` (empreinte `logic` par `(endpoint_id, item_checklist)` + clôture) et refactorings mineurs (factorisation sous-processus `verify.py`/`llm_runner.py`, découpage `render_report.py` et `logic_audit.py`).
+
+---
+
+## Notes, constats live & propositions pour le reviewer
+
+### 1. Mesures réelles post-correctifs (Point 2)
+
+| Cible | Mode | Rappel strict (`@CONFIRMED`, ±3) | Rappel souple | Jaccard (2 runs) | Lots LLM en échec | Candidats vérifiés | Durée / tokens |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`synthetic-app`** *(smoke-test)* | `--full --llm agy --repeat 2` | **5/5** (100.0 %) | 5/5 (100.0 %) | **0.8571** | **0/6 (0.0 %)** | 6/6 (`C=3, U=1, R=2`) | 391.6 s / 37 743 tok |
+| **`nodegoat`** *(OWASP)* | `--full --llm agy --repeat 2` | **4/6** (66.7 %) | **6/6** (100.0 %) | **0.8944** | **1/27 (3.7 %)** | 53/54 (`C=13, U=33, R=7`) | 825.5 s / 109 713 tok |
+
+- **Progrès R3 démontré** sur NodeGoat : les lots LLM en échec passent de **3/11 (27.3 %, 24/57 non vérifiés)** à **1/27 (3.7 % < cible 5 %, 53/54 vérifiés)**, avec le seul candidat non vérifié (`cd-2eb27b5451766c98`) tracé explicitement avec sa cause dans `coverage.json` et le rapport.
+- **Stabilité R2 démontrée** : Jaccard **0.8571** (`synthetic-app`) et **0.8944** (`nodegoat`), largement au-dessus du seuil ≥ 0.70.
+- **Durée R4** : 13 min 45 s sur NodeGoat (dans la fenêtre cible ADR-013 `15–45 min`).
+
+### 2. Diagnostic factuel sur l'effet de R5 (`UNCERTAIN=33` sur NodeGoat)
+
+L'inspection de `verified-candidates.json` sur NodeGoat confirme la pertinence de la question soulevée par la revue :
+- Sur les **candidats de code applicatif** (routes, DAO, middlewares), la garde R5 n'a créé **aucun bruit** : `CONFIRMED=13`, `REFUTED=7`, **`UNCERTAIN=0`**.
+- **31 des 33 `UNCERTAIN`** proviennent d'une seule règle communautaire Opengrep (`rules.community.json.npm.security.package-dependencies-check` sur `package.json`), qui fait **doublon avec Trivy SCA** et que le LLM réfutait en citant `package-lock.json` (rejeté par la règle R5 interdisant les lockfiles comme `mitigation`). Les 2 derniers `UNCERTAIN` concernent `express-cookie-session-*` sur `server.js`.
+- **Écarts strict vs souple sur NodeGoat** (`4/6` strict vs `6/6` souple) : les 2 challenges (`idor` sur `allocations.js` et `xss` sur `profile.js`) sont bien trouvés et confirmés en souple, mais décalés en classe/ligne par rapport à la tolérance stricte (±3 lignes / sink exact).
+
+### 3. Propositions soumises au reviewer / mainteneur
+
+1. **Filtrer la règle doublon `package-dependencies-check` (recommandé, gain immédiat)** :
+   - Exclure `rules.community.json.npm.security.package-dependencies-check` (et règles JSON équivalentes purement SCA déjà couvertes par Trivy) de la génération de candidats Opengrep.
+   - Impact attendu sur NodeGoat : **-57 % de candidats inutiles** (54 → ~23), suppression des 31 `UNCERTAIN` parasites, et baisse proportionnelle de la durée/tokens de D4 (~-4 à 5 min).
+2. **Compléter la couverture du banc complet LLM** :
+   - Lancer `--full --llm agy` sur **`juice-shop`** et **`crapi`** avec `--time-budget 30m` pour mesurer en conditions réelles le rappel strict/souple, la durée réelle (R4) et le comportement du budget temps sur de gros dépôts.
+   - **Cible externe non contaminée (R2)** : remplacer/compléter le smoke-test `synthetic-app` par un dépôt externe choisi par le mainteneur ou un jeu de 2–3 avis **GHSA récents (2025–2026)** avec commit vulnérable épinglé.
+   - **Validation humaine de `bench/adjudication/nodegoat.json`** : faire valider (ou amender) par le mainteneur les 20 jugements pré-adjudiqués pour passer de `pré-adj. agent` à `adj. humaine`.
+3. **Priorité 3 (`R8` + refactorings mineurs)** :
+   - `R8` : baser l'empreinte des constats `logic` D5 sur `(endpoint_id, checklist_item)` et permettre leur clôture propre lorsque l'endpoint est revu sans constat sur cet item.
+   - Refactoring : factoriser l'exécution des sous-processus LLM entre `verify.py`, `logic_audit.py` et `llm_runner.py`, et découper `render_report.py` et `logic_audit.py`.

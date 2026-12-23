@@ -209,3 +209,26 @@ _Post-validation fixes (R6 no-hardlink+redaction, R5 strict mitigation, R7 .NET 
 - **`crapi`** : `rules.custom.sec-audit.cicd.gha-unpinned-action`=54, `rules.community.generic.nginx.security.request-host-used`=36, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=13, `rules.custom.sec-audit.python.tls-verify-disabled`=10, `rules.community.yaml.kubernetes.security.allow-privilege-escalation-no-securitycontext`=10, `rules.community.dockerfile.security.missing-user`=6, `rules.custom.sec-audit.framework.python-debug-enabled`=2, `rules.custom.sec-audit.js.log-sensitive-variable`=2, `rules.community.python.django.security.injection.tainted-sql-string`=1, `rules.community.python.jwt.security.unverified-jwt-decode`=1
 - **`nodegoat`** : `rules.custom.sec-audit.cicd.gha-unpinned-action`=6, `rules.community.html.security.plaintext-http-link`=5, `rules.community.javascript.lang.security.audit.code-string-concat`=3, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=2
 - **`synthetic-app`** : `rules.community.yaml.github-actions.security.run-shell-injection`=1, `rules.custom.sec-audit.cicd.gha-script-injection`=1, `rules.community.javascript.express.security.injection.tainted-sql-string`=1
+
+---
+
+## Run 2026-12-23 15:20 UTC — commit `eb1a624` (`full`)
+
+_Post-validation live (agy, repeat=2) — OWASP NodeGoat_
+
+| Cible | Rappel strict (`@CONFIRMED`, ±3) | Rappel souple | Rappel si tout vérifié | Précision (GT / Adjudiquée) | Jaccard | Findings affichés | Durée | Coût LLM | Détail strict par classe |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `nodegoat` | **4/6** (66.7%) | 6/6 (100.0%) | 6/6 (100.0%) | 14.4% (14/97) / **100.0%** (49/49, pré-adj. agent) | 0.8944 | 185 | 825.5s | 109 713 tok | `code_injection` 1/1, `idor` 0/1, `missing_authz` 1/1, `nosqli` 1/1, `ssrf` 1/1, `xss` 0/1 |
+| **TOTAL** | **4/6** (66.7%) | 6/6 (100.0%) | 6/6 (100.0%) | **14.4%** (14/97) | — | 185 | 825.5s | — | — |
+
+### Failles manquées (baseline)
+
+- **`nodegoat`** : aucune faille manquée.
+
+### Santé LLM & Vérification (R1 / R3 / R5)
+
+- **`nodegoat`** : candidats=54 (vérifiés=53, non vérifiés=1, CONFIRMED=13, UNCERTAIN=33, REFUTED=7) | lots LLM en échec=1/27 (3.7%)
+
+### Comptes par règle (top 10 code/CI/CD — R11)
+
+- **`nodegoat`** : `rules.community.json.npm.security.package-dependencies-check`=31, `logic.other`=16, `logic.xss`=11, `rules.custom.sec-audit.cicd.gha-unpinned-action`=6, `rules.community.html.security.plaintext-http-link`=5, `rules.community.javascript.lang.security.audit.code-string-concat`=3, `logic.nosqli`=3, `logic.missing_authz`=3, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=2, `logic.idor`=2

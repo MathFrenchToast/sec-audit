@@ -182,8 +182,8 @@ Ouvrez `.audit-report/AUDIT_REPORT.html` dans n'importe quel navigateur (aucune 
 
 | Adaptateur | Confinement appliqué par `sec-audit` | Limites connues |
 | :--- | :--- | :--- |
-| **`claude`** | Exécution dans une **copie temporaire assainie (R6)** (sans `.git/`, sans fichiers sensibles, valeurs Gitleaks masquées 1:1) + `--restricted --strict-mcp-config --allowedTools Read,Glob,Grep` + `--settings` refusant les fichiers de secrets. Traces validées sur le dépôt réel. | Dépend de la prise en charge des flags par la version locale de Claude Code. |
-| **`agy`** | Exécution dans une **copie temporaire assainie (R6)** + `--sandbox` (isolation réseau) + `--settings` éphémère : `write_file(*)`, `read_url(*)` et `read_file` sur secrets refusés ; liste blanche stricte (`rg`, `grep`, `ls`, `wc`, `git ls-files`), refus `git log`/`git show`/`rg -u`/`--unrestricted`/`--no-ignore`/`cat`/`head`/`tail`/`find`, flags dangereux et redirections/subshells. | L'interdiction d'écriture repose sur les règles de permission d'`agy` et le caractère éphémère de la copie assainie. |
+| **`claude`** | Exécution dans une **copie temporaire assainie indépendante en lecture seule (`0o444`, sans liens physiques, sans `.git/`, sans fichiers sensibles, tous fichiers texte rédigés ligne à ligne 1:1 — R6)** + `--restricted --strict-mcp-config --allowedTools Read,Glob,Grep` + `--settings` refusant les fichiers de secrets. Traces validées sur le dépôt réel. | Dépend de la prise en charge des flags par la version locale de Claude Code. |
+| **`agy`** | Exécution dans une **copie temporaire assainie indépendante en lecture seule (`0o444`, sans liens physiques — R6)** + `--sandbox` (isolation réseau) + `--settings` éphémère : `write_file(*)`, `read_url(*)` et `read_file` sur secrets refusés ; liste blanche stricte (`rg`, `grep`, `ls`, `wc`, `git ls-files`), refus `git log`/`git show`/`rg -u`/`--unrestricted`/`--no-ignore`/`cat`/`head`/`tail`/`find`, flags dangereux et redirections/subshells. | L'isolation en écriture repose sur les fichiers `0o444` de la copie temporaire (jamais liée au dépôt réel) et les règles de permission d'`agy`. |
 | **`opencode`** | Exclu de `--llm auto`. Avertissement explicite + injection best-effort de `OPENCODE_CONFIG_CONTENT` (`edit`/`bash`/`shell`/`webfetch` à `deny`). | **Non garanti lecture seule** : peut charger la configuration locale du dépôt audité ; à éviter sur un dépôt non fiable. |
 | **`--llm-cmd`** | **Aucune restriction** appliquée par `sec-audit`. | L'utilisateur est responsable du confinement de sa commande personnalisée. |
 
@@ -199,6 +199,43 @@ Ouvrez `.audit-report/AUDIT_REPORT.html` dans n'importe quel navigateur (aucune 
 1. Ajouter `.audit-report/` dans le `.gitignore` du dépôt audité.
 2. **En local** : conserver `.audit-report/sec-audit.db` sur le poste (ou isoler complètement le dépôt via `--out ~/audits/<repo>`).
 3. **En CI/CD** : restaurer `sec-audit.db` depuis le **cache ou artifact CI privé** du run précédent (`sec-audit --db ./ci-cache/sec-audit.db ...`), puis publier `sec-audit.db`, `AUDIT_REPORT.html`, `sbom.cdx.json` et `*.sarif` comme **artifacts CI privés** (et/ou ingérer les `.sarif` dans GitHub Code Scanning / OWASP DefectDojo).
+
+---
+
+## Banc de détection & résultats
+
+`sec-audit` inclut un banc de mesure reproductible ([bench/run_bench.py](bench/run_bench.py), [bench/score.py](bench/score.py)) pour évaluer le rappel, la précision, la stabilité et la durée sans exécuter les applications cibles.
+
+### Cibles & cas de test épinglés
+
+| Cible | Dépôt / source | Stack | Vérité terrain | Rôle & remarques |
+| :--- | :--- | :--- | :--- | :--- |
+| **`juice-shop`** | [OWASP Juice Shop](https://github.com/juice-shop/juice-shop) (`2ce4a9b3f6`) | TypeScript / Express / Sequelize | [juice-shop.json](bench/ground_truth/juice-shop.json) (12 failles) | SQLi, IDOR, Open Redirect, Path Traversal, SSRF, Code Injection, XXE, NoSQLi. |
+| **`crapi`** | [OWASP crAPI](https://github.com/OWASP/crAPI) (`4f7d4cb8cb`) | Java Spring / Python Django / Go | [crapi.json](bench/ground_truth/crapi.json) (8 failles) | BOLA/IDOR multi-services, SSRF, Command Injection, NoSQLi (service Go non cartographié par D2). |
+| **`nodegoat`** | [OWASP NodeGoat](https://github.com/OWASP/NodeGoat) (`c5cb68a708`) | JavaScript / Express / MongoDB | [nodegoat.json](bench/ground_truth/nodegoat.json) (6 failles) + [pré-adjudication](bench/adjudication/nodegoat.json) | `eval()` RCE, NoSQLi `$where`, IDOR, SSRF, BFLA, XSS. Pré-adjudication TP/FP assistée par agent (en attente de validation humaine). |
+| **`synthetic-app`** | [bench/synthetic_app/](bench/synthetic_app/) (local) | JavaScript Express + GitHub Actions | [synthetic-app.json](bench/ground_truth/synthetic-app.json) (5 failles + 2 endpoints sains) | Smoke-test synthétique écrit par l'agent (IDOR, BFLA, SQLi, SSRF, injection CI/CD GHA). Ne remplace pas une cible externe non contaminée. |
+| **`dotnet-aspnet`** *(fixtures D2)* | [tests/fixtures/inventory/dotnet-aspnet/](tests/fixtures/inventory/dotnet-aspnet/) | C# / ASP.NET Core | Validé en CI unitaire ([test_p2_and_dotnet.py](tests/test_p2_and_dotnet.py)) | Minimal APIs, `MapGroup().RequireAuthorization()`, MVC `[Route("api/[controller]")]`, `[Authorize]` de classe, `async Task<IActionResult>`, `[AllowAnonymous]`. |
+
+### Ce qui est trouvé (mesures actuelles)
+
+Les métriques distinguent le **rappel strict (`@CONFIRMED`, ±3 lignes, classe exacte, sink uniquement)**, le **rappel souple** (±10 lignes, classes proches), et le **rappel si tout était vérifié** (plafond incluant les candidats Phase 1 non encore vérifiés par le LLM). Historique complet et comptes par règle dans [bench/RESULTS.md](bench/RESULTS.md).
+
+| Cible | Mode | Rappel strict (`@CONFIRMED`) | Rappel si tout vérifié | Ce qui est détecté / observé | Durée |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| **`synthetic-app`** | Complet (`agy`, 2 runs) | **5/5** (100.0 %) | 5/5 | `cicd_injection` 1/1, `idor` 1/1, `missing_authz` 1/1, `sqli` 1/1, `ssrf` 1/1 ; **Jaccard = 0.8571** ; **0/6 lots en échec** ; les 2 endpoints sains réfutés (`REFUTED=2`). | 391.6 s |
+| **`juice-shop`** | Phase 1 seule | **2/12** (16.7 %) | **8/12** (66.7 %) | Phase 1 détecte directement les 2 SQLi (`routes/login.ts`, `routes/search.ts`) et remonte 6 autres failles en candidats (code injection, path traversal, open redirect, etc.) ; 29 alertes code (0 FP prompt-injection). | 42.9 s |
+| **`nodegoat`** | Complet (`agy`, 2 runs) | **4/6** (66.7 %) *(souple : **6/6**, 100.0 %)* | 6/6 (100.0 %) | Détecte `code_injection` 1/1, `missing_authz` 1/1, `nosqli` 1/1, `ssrf` 1/1 en strict (+ `idor` et `xss` en souple) ; **Jaccard = 0.8944** ; **1/27 lot en échec (3.7 %)** ; 53/54 candidats vérifiés (`CONFIRMED=13`, `REFUTED=7`, `UNCERTAIN=33` dont 31 sur `package-dependencies-check` rejetant `package-lock.json` comme mitigation R5) ; 100 % (49/49) sur pré-adjudication agent. | 825.5 s |
+| **`crapi`** | Phase 1 seule | **0/8** (0.0 %) | 1/8 (12.5 %) | Les 8 failles cibles sont majoritairement logique métier/BOLA et multi-fichiers (nécessitent les phases LLM D4/D5) ; 137 alertes code après déduplication GHA et exclusion Spring CSRF stateless. | 15.1 s |
+
+### Reproduire le banc localement
+
+```bash
+# Phase 1 déterministe seule sur les 4 cibles (~75s, 0 token)
+python3 bench/run_bench.py --phase1-only --cache-dir /tmp/sec-audit-bench
+
+# Run complet avec LLM + stabilité Jaccard (2 runs) sur une cible
+python3 bench/run_bench.py --full --llm agy --repeat 2 --targets nodegoat --cache-dir /tmp/sec-audit-bench --append-results
+```
 
 ---
 
