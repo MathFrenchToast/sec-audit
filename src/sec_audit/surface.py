@@ -67,13 +67,14 @@ FILENAME_TO_LANGUAGE: dict[str, str] = {
     "makefile": "makefile",
 }
 
-INVENTORY_SUPPORTED_LANGUAGES = frozenset({"javascript", "typescript", "python", "java"})
+INVENTORY_SUPPORTED_LANGUAGES = frozenset({"javascript", "typescript", "python", "java", "csharp"})
 
 LANGUAGE_TO_RULESETS: dict[str, tuple[str, ...]] = {
     "javascript": ("express-nestjs.yaml", "sinks.yaml"),
     "typescript": ("express-nestjs.yaml", "sinks.yaml"),
     "python": ("python-web.yaml", "sinks.yaml"),
     "java": ("java-spring.yaml", "sinks.yaml"),
+    "csharp": ("dotnet-aspnet.yaml", "sinks.yaml"),
     "go": ("sinks.yaml",),
 }
 
@@ -84,6 +85,16 @@ SPRING_ANN_TO_METHOD: dict[str, str] = {
     "PatchMapping": "PATCH",
     "DeleteMapping": "DELETE",
     "RequestMapping": "ALL",
+    "HttpGet": "GET",
+    "HttpPost": "POST",
+    "HttpPut": "PUT",
+    "HttpPatch": "PATCH",
+    "HttpDelete": "DELETE",
+    "MapGet": "GET",
+    "MapPost": "POST",
+    "MapPut": "PUT",
+    "MapPatch": "PATCH",
+    "MapDelete": "DELETE",
 }
 
 AUTH_HINT_RE = re.compile(
@@ -94,7 +105,7 @@ AUTH_HINT_RE = re.compile(
 
 PATH_PARAM_RE = re.compile(
     r"(?:(?<=^)|(?<=/)):([A-Za-z_][A-Za-z0-9_]*)"
-    r"|\{([A-Za-z_][A-Za-z0-9_]*)\}"
+    r"|\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]+)?\}"
     r"|<(?:[A-Za-z_]+:)?([A-Za-z_][A-Za-z0-9_]*)>"
 )
 
@@ -437,9 +448,10 @@ def build_surface_from_opengrep_json(
     """Transform Opengrep `--json` inventory results + repo stack info into `surface.json`."""
     results = (opengrep_data or {}).get("results") or []
 
-    # First pass: collect global auth, path-scoped auth middlewares, and auth decorators
+    # First pass: collect global auth, path-scoped auth middlewares, auth decorators, and explicit allow_anonymous
     has_global_auth = False
     auth_decorators_by_file: dict[str, list[tuple[int, str, str]]] = {}
+    allow_anonymous_by_file: dict[str, set[str]] = {}
     scoped_auth_prefixes: list[tuple[str, str]] = []
 
     raw_endpoints: list[dict[str, Any]] = []
@@ -468,6 +480,10 @@ def build_surface_from_opengrep_json(
             dec_name = metavars.get("$DEC") or metavars.get("$ANN") or metavars.get("$...GUARD") or "auth"
             dec_handler = (metavars.get("$HANDLER") or "").strip()
             auth_decorators_by_file.setdefault(rel_file, []).append((start_line, dec_name, dec_handler))
+        elif inv_type == "allow_anonymous":
+            anon_handler = (metavars.get("$HANDLER") or "").strip()
+            if anon_handler:
+                allow_anonymous_by_file.setdefault(rel_file, set()).add(anon_handler)
         elif inv_type == "middleware":
             mw_tokens = _parse_middleware_tokens(metavars.get("$...MW", ""))
             if any(AUTH_HINT_RE.search(t) for t in mw_tokens):
@@ -513,13 +529,13 @@ def build_surface_from_opengrep_json(
         rel_file = item["file"]
         line = item["line"]
 
-        raw_method = mv.get("$METHOD") or SPRING_ANN_TO_METHOD.get(mv.get("$ANN", ""), "ALL")
+        raw_method = SPRING_ANN_TO_METHOD.get(mv.get("$METHOD", ""), "") or mv.get("$METHOD") or SPRING_ANN_TO_METHOD.get(mv.get("$ANN", ""), "ALL")
         method = raw_method.upper()
         if method == "API_ROUTE":
             method = "ALL"
 
-        raw_path = mv.get("$PATH", "/")
-        paths = _expand_route_paths(raw_path) if raw_path else ["/"]
+        raw_path = mv.get("$PATH", "")
+        paths = _expand_route_paths(raw_path) if raw_path else [f"/{(mv.get('$HANDLER') or '').strip()}"]
         handler = (mv.get("$HANDLER") or "").strip()[:100]
         middlewares = _parse_middleware_tokens(mv.get("$...MW", ""))
 
@@ -531,7 +547,11 @@ def build_surface_from_opengrep_json(
                 continue
             seen_ep_ids.add(ep_id)
 
-            route_auth = _has_route_level_auth(
+            explicit_anon = (
+                (handler and handler in allow_anonymous_by_file.get(rel_file, set()))
+                or ".AllowAnonymous(" in item["lines"]
+            )
+            route_auth = (not explicit_anon) and _has_route_level_auth(
                 middlewares=middlewares,
                 handler=handler,
                 file_path=rel_file,
@@ -541,7 +561,9 @@ def build_surface_from_opengrep_json(
                 scoped_auth_prefixes=scoped_auth_prefixes,
                 extra_lines=item["lines"],
             )
-            if route_auth:
+            if explicit_anon:
+                auth_state = "absent"
+            elif route_auth:
                 auth_state = "present"
             elif has_global_auth:
                 auth_state = "unknown"

@@ -366,7 +366,9 @@ if "cd-ref" in prompt:
         "verdict": "REFUTED",
         "vuln_class": "ssrf",
         "cwe": ["CWE-918"],
-        "trace": [],
+        "trace": [
+            {{"role": "mitigation", "file": "service.py", "line": 4, "note": "URL allowlist checked before call"}}
+        ],
         "preconditions": "",
         "missing_control": "",
         "remediation": "",

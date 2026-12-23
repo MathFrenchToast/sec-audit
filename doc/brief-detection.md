@@ -35,7 +35,7 @@
 
 **Nouvel objectif** : une **analyse de sécurité rapide qui maximise la valeur de détection**. On cherche le plus possible de vraies failles exploitables, avec peu de bruit, en un temps borné.
 
-**Durée cible** : **[DÉCISION MAINTENEUR]**. La proposition est de 30 minutes maximum sur un dépôt moyen (50 à 150 k lignes), phases LLM comprises, grâce au parallélisme.
+**Durée cible** : **alignée sur l'ADR-013 (15 à 45 minutes)** sur un dépôt moyen (50 à 150 k lignes), phases LLM comprises, grâce au parallélisme et à `--time-budget`. Un usage en pipeline longue durée (ex. hebdomadaire) est accepté, avec maintien du gate `--fail-on` et du cache différentiel SQLite.
 
 ### Diagnostic qui motive ce brief
 

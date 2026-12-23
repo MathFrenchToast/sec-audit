@@ -1,0 +1,128 @@
+{
+  "schema_version": "1.0",
+  "target": "nodegoat",
+  "commit": "c5cb68a7084e4ae7dcc60e6a98768720a81841e8",
+  "notes": "Adjudication manuelle TP/FP des constats de code vérifiés sur disque sur OWASP NodeGoat hors sous-ensemble des 6 challenges ground_truth (R2).",
+  "judgments": [
+    {
+      "file": "app/routes/index.js",
+      "line_range": [68, 75],
+      "label": "TP",
+      "note": "Open Redirect confirmé : res.redirect(req.query.url) sur GET /learn (CWE-601)."
+    },
+    {
+      "file": "app/routes/profile.js",
+      "line_range": [55, 65],
+      "label": "TP",
+      "note": "ReDoS confirmé : regex /([0-9]+)+\\#/ sur req.body.bankRouting (CWE-1333)."
+    },
+    {
+      "file": "app/data/user-dao.js",
+      "line_range": [20, 48],
+      "label": "TP",
+      "note": "Stockage des mots de passe en clair dans MongoDB (CWE-256 / CWE-521)."
+    },
+    {
+      "file": "app/data/user-dao.js",
+      "line_range": [85, 110],
+      "label": "TP",
+      "note": "NoSQL Injection confirmée sur POST /login et /signup (usersCol.findOne({ userName }) sans typeof === 'string', CWE-943)."
+    },
+    {
+      "file": "server.js",
+      "line_range": [12, 145],
+      "label": "TP",
+      "note": "Protection CSRF désactivée globalement et Swig autoescape: false (CWE-352 / CWE-79)."
+    },
+    {
+      "file": "app/views/memos.html",
+      "line_range": [25, 36],
+      "label": "TP",
+      "note": "XSS stockée via marked 0.3.5 (CVE-2016-10531) et autoescape désactivé (CWE-79)."
+    },
+    {
+      "file": "app/views/benefits.html",
+      "line_range": [45, 60],
+      "label": "TP",
+      "note": "XSS stockée sur user.firstName/lastName/benefitStartDate (CWE-79)."
+    },
+    {
+      "file": "app/views/profile.html",
+      "line_range": [40, 82],
+      "label": "TP",
+      "note": "XSS réfléchie/stockée sur {{firstNameSafeString}} et champs profil sans échappement (CWE-79)."
+    },
+    {
+      "file": "app/views/allocations.html",
+      "line_range": [10, 20],
+      "label": "TP",
+      "note": "XSS réfléchie via userId non échappé dans allocations.html (CWE-79)."
+    },
+    {
+      "file": "app/views/layout.html",
+      "line_range": [70, 80],
+      "label": "TP",
+      "note": "XSS stockée sur firstName/lastName dans layout.html (CWE-79)."
+    },
+    {
+      "file": "app/views/login.html",
+      "line_range": [100, 112],
+      "label": "TP",
+      "note": "XSS réfléchie dans login.html avec autoescape désactivé (CWE-79)."
+    },
+    {
+      "file": "app/views/signup.html",
+      "line_range": [68, 98],
+      "label": "TP",
+      "note": "XSS réfléchie dans signup.html avec autoescape désactivé (CWE-79)."
+    },
+    {
+      "file": "app/routes/research.js",
+      "line_range": [20, 30],
+      "label": "TP",
+      "note": "XSS réfléchie : res.write(body) en Content-Type: text/html depuis une URL distante contrôlée (CWE-79)."
+    },
+    {
+      "file": "app/data/benefits-dao.js",
+      "line_range": [12, 30],
+      "label": "TP",
+      "note": "Exposition excessive / absence de projection et pagination bornée sur usersCol.find() + BFLA/IDOR (CWE-200 / CWE-770 / CWE-862)."
+    },
+    {
+      "file": "app/data/memos-dao.js",
+      "line_range": [24, 34],
+      "label": "TP",
+      "note": "Absence de borne de pagination (.limit()) sur memosCol.find() (CWE-770)."
+    },
+    {
+      "file": "app/data/profile-dao.js",
+      "line_range": [72, 85],
+      "label": "TP",
+      "note": "Stockage en clair de PII (SSN/bankAcc) sans chiffrement au repos (CWE-312)."
+    },
+    {
+      "file": "app/routes/session.js",
+      "line_range": [58, 70],
+      "label": "TP",
+      "note": "Énumération d'utilisateurs / journalisation non assainie (CWE-204 / CWE-117)."
+    },
+    {
+      "file": "app/routes/session.js",
+      "line_range": [215, 228],
+      "label": "TP",
+      "note": "Condition de course TOCTOU à l'inscription sans index unique MongoDB (CWE-362)."
+    },
+    {
+      "file": "docker-compose.yml",
+      "line_range": [1, 25],
+      "label": "TP",
+      "note": "Durcissement conteneur MongoDB (read_only / no-new-privileges, CWE-732)."
+    },
+    {
+      "file": "app/views/benefits.html",
+      "rule_id": "rules.community.python.django.security.django-no-csrf-token",
+      "label": "FP",
+      "note": "Règle Django déclenchée sur template Swig Node.js (bien que CSRF manque globalement, règle non pertinente)."
+    }
+  ]
+}

@@ -47,3 +47,4 @@ Règles strictes :
 - `vuln_class` ∈ `sqli`, `idor`, `missing_authz`, `mass_assignment`, `ssrf`, `path_traversal`, `xss`, `deserialization`, `code_injection`, `command_injection`, `xxe`, `open_redirect`, `race`, `other`.
 - `base_severity` ∈ `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`.
 - Pour tout `CONFIRMED`, `trace` est **obligatoire** : chaque `file` doit être un chemin relatif réel du dépôt et chaque `line` une ligne exacte existante (`entry` = point d'entrée, `sink` = ligne du candidat).
+- Pour tout `REFUTED`, `trace` doit citer au moins une étape avec `"role": "mitigation"` pointant sur le fichier et la ligne exacte du contrôle protecteur (validation, requête paramétrée, constante non contrôlée, middleware d'auth) ; sinon le verdict sera automatiquement rétrogradé en `UNCERTAIN`.

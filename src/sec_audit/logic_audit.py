@@ -32,10 +32,12 @@ from typing import Any
 
 from sec_audit.issue_db import is_core_security_path, scan_file_hashes
 from sec_audit.llm_runner import USAGE_KEYS, _read_current_run_meta, save_phase_metrics
+from sec_audit.sanitize_workspace import sanitized_llm_workspace
 from sec_audit.verify import (
     DEFAULT_LLM_JOBS,
     _invoke_verify_batch_once,
     lookup_verify_cache,
+    make_verify_cache_key,
     save_verify_cache,
     validate_trace,
 )
@@ -501,7 +503,8 @@ def run_guided_logic_audit(
         ep_id = str(ep.get("endpoint_id") or "")
         if not ep_id:
             continue
-        cached = None if force_full else lookup_verify_cache(db_path, f"logic:{ep_id}", current_hashes)
+        ckey = make_verify_cache_key(f"logic:{ep_id}", provider=provider, model=model, skill_text=skill_text)
+        cached = None if force_full else lookup_verify_cache(db_path, ckey, current_hashes)
         if isinstance(cached, dict) and isinstance(cached.get("endpoint"), dict):
             endpoint_reviews[ep_id] = cached["endpoint"]
             for f in cached.get("findings") or []:
@@ -527,6 +530,7 @@ def run_guided_logic_audit(
 
     def _run_endpoint_batch(
         batch_items: list[dict[str, Any]],
+        llm_cwd: Path,
     ) -> tuple[dict[str, Any] | None, float | None, str | None]:
         if deadline is not None and time.monotonic() >= deadline:
             return None, None, "time_budget"
@@ -538,7 +542,7 @@ def run_guided_logic_audit(
                 return None, cost_acc, "time_budget"
             text, _dur, cost, err = _invoke_verify_batch_once(
                 prompt=prompt,
-                target_repo=target_repo,
+                target_repo=llm_cwd,
                 out_dir=out_dir,
                 provider=provider,
                 llm_cmd=llm_cmd,
@@ -558,236 +562,235 @@ def run_guided_logic_audit(
         return None, cost_acc, last_err
 
     db_lock = threading.Lock()
-    if batches:
-        workers = max(1, min(int(llm_jobs), len(batches)))
-        next_idx = 0
-        in_flight: dict[concurrent.futures.Future[tuple[dict[str, Any] | None, float | None, str | None]], list[dict[str, Any]]] = {}
+    global_config_files = _select_global_config_files(surface_data, current_hashes)
+    global_ckey = make_verify_cache_key("logic:global-config", provider=provider, model=model, skill_text=skill_text)
+    cached_global = None if force_full else lookup_verify_cache(db_path, global_ckey, current_hashes)
+    need_global_call = not (isinstance(cached_global, dict) and cached_global.get("status") == "reviewed")
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            while next_idx < len(batches) or in_flight:
-                # Submit next batches in strict priority order while budget remains
-                while next_idx < len(batches) and len(in_flight) < workers:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        for remaining_batch in batches[next_idx:]:
-                            for ep in remaining_batch:
-                                skipped_by_id[str(ep["endpoint_id"])] = "time_budget"
-                        next_idx = len(batches)
+    with sanitized_llm_workspace(target_repo, out_dir=out_dir, respect_gitignore=respect_gitignore) as llm_cwd:
+        if batches:
+            workers = max(1, min(int(llm_jobs), len(batches)))
+            next_idx = 0
+            in_flight: dict[concurrent.futures.Future[tuple[dict[str, Any] | None, float | None, str | None]], list[dict[str, Any]]] = {}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                while next_idx < len(batches) or in_flight:
+                    while next_idx < len(batches) and len(in_flight) < workers:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            for remaining_batch in batches[next_idx:]:
+                                for ep in remaining_batch:
+                                    skipped_by_id[str(ep["endpoint_id"])] = "time_budget"
+                            next_idx = len(batches)
+                            break
+                        b = batches[next_idx]
+                        next_idx += 1
+                        executed_batches += 1
+                        in_flight[pool.submit(_run_endpoint_batch, b, llm_cwd)] = b
+
+                    if not in_flight:
                         break
-                    b = batches[next_idx]
-                    next_idx += 1
-                    executed_batches += 1
-                    in_flight[pool.submit(_run_endpoint_batch, b)] = b
 
-                if not in_flight:
-                    break
+                    done, _pending = concurrent.futures.wait(
+                        in_flight.keys(),
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    for fut in done:
+                        batch_items = in_flight.pop(fut)
+                        try:
+                            parsed, b_cost, b_err = fut.result()
+                        except Exception as exc:
+                            parsed, b_cost, b_err = None, None, str(exc)
 
-                done, _pending = concurrent.futures.wait(
-                    in_flight.keys(),
-                    return_when=concurrent.futures.FIRST_COMPLETED,
-                )
-                for fut in done:
-                    batch_items = in_flight.pop(fut)
-                    try:
-                        parsed, b_cost, b_err = fut.result()
-                    except Exception as exc:
-                        parsed, b_cost, b_err = None, None, str(exc)
+                        if b_cost is not None:
+                            total_cost += b_cost
+                            has_cost = True
 
-                    if b_cost is not None:
-                        total_cost += b_cost
-                        has_cost = True
-
-                    if b_err is not None or parsed is None:
-                        if b_err == "time_budget":
-                            reason = "time_budget"
-                        elif b_err and "timeout" in b_err.lower():
-                            reason = "timeout"
-                            failed_batches += 1
-                        else:
-                            reason = "batch_failed"
-                            failed_batches += 1
-                        for ep in batch_items:
-                            skipped_by_id[str(ep["endpoint_id"])] = reason
-                        if reason != "time_budget":
-                            print(
-                                f"[WARN][logic] Lot de {len(batch_items)} endpoint(s) en échec ({reason}) : {b_err}",
-                                file=sys.stderr,
-                            )
-                        continue
-
-                    # Collect executive summary lines from batch
-                    batch_sum_lines = [ln for ln in parsed.get("executive_summary") or [] if ln]
-                    summary_lines.extend(batch_sum_lines)
-
-                    # Validate findings for this batch
-                    ep_findings_map: dict[str, list[dict[str, Any]]] = {
-                        str(ep["endpoint_id"]): [] for ep in batch_items if ep.get("endpoint_id")
-                    }
-                    batch_ep_ids = set(ep_findings_map.keys())
-                    for raw_f in parsed.get("findings") or []:
-                        ref_id = str(raw_f.get("ref") or "").strip()
-                        ep_obj = ep_by_id.get(ref_id)
-                        anchor = (
-                            {
-                                "candidate_id": ref_id,
-                                "file": ep_obj.get("file", ""),
-                                "line": ep_obj.get("line"),
-                            }
-                            if ep_obj
-                            else {"candidate_id": ref_id or "logic"}
-                        )
-                        validated = validate_trace(
-                            raw_f,
-                            anchor,
-                            surface_data,
-                            target_repo,
-                            require_candidate_sink_match=False,
-                        )
-                        if ep_obj is None and validated.get("matched_endpoint_id"):
-                            ep_obj = ep_by_id.get(str(validated["matched_endpoint_id"]))
-                        fp = compute_logic_fingerprint(validated, ep_obj)
-                        loc_file, loc_line = _extract_primary_location(validated, ep_obj)
-                        validated["fingerprint"] = fp
-                        validated["file"] = loc_file
-                        validated["line"] = loc_line
-                        validated["scope"] = "endpoint"
-                        findings_by_fp[fp] = validated
-
-                        owner_ep_id = (
-                            ref_id
-                            if ref_id in batch_ep_ids
-                            else str(validated.get("matched_endpoint_id") or "")
-                        )
-                        if owner_ep_id in ep_findings_map:
-                            ep_findings_map[owner_ep_id].append(validated)
-
-                    # Record endpoint reviews & persist to differential cache
-                    parsed_ep_by_id = {
-                        str(e.get("endpoint_id") or ""): e for e in parsed.get("endpoints") or [] if e.get("endpoint_id")
-                    }
-                    for ep in batch_items:
-                        ep_id = str(ep["endpoint_id"])
-                        raw_ep = parsed_ep_by_id.get(ep_id) or {}
-                        ep_status = str(raw_ep.get("status") or "reviewed").strip().lower()
-                        if ep_status == "skipped":
-                            skipped_by_id[ep_id] = str(raw_ep.get("reason") or "skipped_by_llm")
+                        if b_err is not None or parsed is None:
+                            if b_err == "time_budget":
+                                reason = "time_budget"
+                            elif b_err and "timeout" in b_err.lower():
+                                reason = "timeout"
+                                failed_batches += 1
+                            else:
+                                reason = "batch_failed"
+                                failed_batches += 1
+                            for ep in batch_items:
+                                skipped_by_id[str(ep["endpoint_id"])] = reason
+                            if reason != "time_budget":
+                                print(
+                                    f"[WARN][logic] Lot de {len(batch_items)} endpoint(s) en échec ({reason}) : {b_err}",
+                                    file=sys.stderr,
+                                )
                             continue
 
-                        ep_record = {
-                            "endpoint_id": ep_id,
-                            "method": ep.get("method"),
-                            "path": ep.get("path"),
-                            "file": ep.get("file"),
-                            "line": ep.get("line"),
-                            "auth": ep.get("auth"),
-                            "status": "reviewed",
-                            "checks": _normalize_endpoint_checks(raw_ep.get("checks")),
-                        }
-                        endpoint_reviews[ep_id] = ep_record
+                        batch_sum_lines = [ln for ln in parsed.get("executive_summary") or [] if ln]
+                        summary_lines.extend(batch_sum_lines)
 
-                        # Gather trace files for cache invalidation
-                        ep_findings = ep_findings_map.get(ep_id) or []
-                        synthetic_trace = [
-                            st for f in ep_findings for st in (f.get("trace") or []) if isinstance(st, dict)
-                        ]
-                        cache_payload = {
-                            "endpoint": ep_record,
-                            "findings": ep_findings,
-                            "summary_lines": batch_sum_lines[:3],
-                            "trace": synthetic_trace,
+                        ep_findings_map: dict[str, list[dict[str, Any]]] = {
+                            str(ep["endpoint_id"]): [] for ep in batch_items if ep.get("endpoint_id")
                         }
-                        with db_lock:
-                            save_verify_cache(
-                                db_path,
-                                f"logic:{ep_id}",
-                                cache_payload,
-                                str(ep.get("file") or ""),
-                                current_hashes,
+                        batch_ep_ids = set(ep_findings_map.keys())
+                        for raw_f in parsed.get("findings") or []:
+                            ref_id = str(raw_f.get("ref") or "").strip()
+                            ep_obj = ep_by_id.get(ref_id)
+                            anchor = (
+                                {
+                                    "candidate_id": ref_id,
+                                    "file": ep_obj.get("file", ""),
+                                    "line": ep_obj.get("line"),
+                                }
+                                if ep_obj
+                                else {"candidate_id": ref_id or "logic"}
                             )
+                            validated = validate_trace(
+                                raw_f,
+                                anchor,
+                                surface_data,
+                                target_repo,
+                                require_candidate_sink_match=False,
+                            )
+                            if ep_obj is None and validated.get("matched_endpoint_id"):
+                                ep_obj = ep_by_id.get(str(validated["matched_endpoint_id"]))
+                            fp = compute_logic_fingerprint(validated, ep_obj)
+                            loc_file, loc_line = _extract_primary_location(validated, ep_obj)
+                            validated["fingerprint"] = fp
+                            validated["file"] = loc_file
+                            validated["line"] = loc_line
+                            validated["scope"] = "endpoint"
+                            findings_by_fp[fp] = validated
 
-    # 3. Single short transverse pass on global security configuration (`global-config`)
-    global_config_files = _select_global_config_files(surface_data, current_hashes)
-    global_status = "skipped"
-    global_findings: list[dict[str, Any]] = []
+                            owner_ep_id = (
+                                ref_id
+                                if ref_id in batch_ep_ids
+                                else str(validated.get("matched_endpoint_id") or "")
+                            )
+                            if owner_ep_id in ep_findings_map:
+                                ep_findings_map[owner_ep_id].append(validated)
 
-    cached_global = None if force_full else lookup_verify_cache(db_path, "logic:global-config", current_hashes)
-    if isinstance(cached_global, dict) and cached_global.get("status") == "reviewed":
-        global_status = "cached"
-        for f in cached_global.get("findings") or []:
-            if isinstance(f, dict) and f.get("fingerprint"):
-                findings_by_fp[str(f["fingerprint"])] = f
-                global_findings.append(f)
-        for ln in cached_global.get("summary_lines") or []:
-            if isinstance(ln, str) and ln.strip():
-                summary_lines.append(ln.strip())
-    elif deadline is not None and time.monotonic() >= deadline:
-        global_status = "time_budget"
-    else:
-        executed_batches += 1
-        g_prompt = _build_global_config_prompt(surface_data, global_config_files, skill_text)
-        g_parsed: dict[str, Any] | None = None
-        g_err: str | None = None
-        for _attempt in range(2):
-            text, _dur, cost, err = _invoke_verify_batch_once(
-                prompt=g_prompt,
-                target_repo=target_repo,
-                out_dir=out_dir,
-                provider=provider,
-                llm_cmd=llm_cmd,
-                model=model,
-                effort=effort,
-                timeout_str=batch_timeout,
-            )
-            if cost is not None:
-                total_cost += cost
-                has_cost = True
-            if err is None:
-                g_parsed = parse_logic_output(text)
-                g_err = None
-                break
-            g_err = err
+                        parsed_ep_by_id = {
+                            str(e.get("endpoint_id") or ""): e for e in parsed.get("endpoints") or [] if e.get("endpoint_id")
+                        }
+                        for ep in batch_items:
+                            ep_id = str(ep["endpoint_id"])
+                            raw_ep = parsed_ep_by_id.get(ep_id) or {}
+                            ep_status = str(raw_ep.get("status") or "reviewed").strip().lower()
+                            if ep_status == "skipped":
+                                skipped_by_id[ep_id] = str(raw_ep.get("reason") or "skipped_by_llm")
+                                continue
 
-        if g_err is not None or g_parsed is None:
-            failed_batches += 1
-            global_status = "timeout" if (g_err and "timeout" in g_err.lower()) else "failed"
-            print(f"[WARN][logic] Passe transverse global-config en échec ({global_status}) : {g_err}", file=sys.stderr)
+                            ep_record = {
+                                "endpoint_id": ep_id,
+                                "method": ep.get("method"),
+                                "path": ep.get("path"),
+                                "file": ep.get("file"),
+                                "line": ep.get("line"),
+                                "auth": ep.get("auth"),
+                                "status": "reviewed",
+                                "checks": _normalize_endpoint_checks(raw_ep.get("checks")),
+                            }
+                            endpoint_reviews[ep_id] = ep_record
+
+                            ep_findings = ep_findings_map.get(ep_id) or []
+                            synthetic_trace = [
+                                st for f in ep_findings for st in (f.get("trace") or []) if isinstance(st, dict)
+                            ]
+                            cache_payload = {
+                                "endpoint": ep_record,
+                                "findings": ep_findings,
+                                "summary_lines": batch_sum_lines[:3],
+                                "trace": synthetic_trace,
+                            }
+                            ckey = make_verify_cache_key(f"logic:{ep_id}", provider=provider, model=model, skill_text=skill_text)
+                            with db_lock:
+                                save_verify_cache(
+                                    db_path,
+                                    ckey,
+                                    cache_payload,
+                                    str(ep.get("file") or ""),
+                                    current_hashes,
+                                )
+
+        # 3. Single short transverse pass on global security configuration (`global-config`)
+        global_status = "skipped"
+        global_findings: list[dict[str, Any]] = []
+
+        if not need_global_call and isinstance(cached_global, dict):
+            global_status = "cached"
+            for f in cached_global.get("findings") or []:
+                if isinstance(f, dict) and f.get("fingerprint"):
+                    findings_by_fp[str(f["fingerprint"])] = f
+                    global_findings.append(f)
+            for ln in cached_global.get("summary_lines") or []:
+                if isinstance(ln, str) and ln.strip():
+                    summary_lines.append(ln.strip())
+        elif deadline is not None and time.monotonic() >= deadline:
+            global_status = "time_budget"
         else:
-            global_status = "reviewed"
-            g_sum = [ln for ln in g_parsed.get("executive_summary") or [] if ln]
-            summary_lines.extend(g_sum)
-            for raw_f in g_parsed.get("findings") or []:
-                validated = validate_trace(
-                    raw_f,
-                    {"candidate_id": "global-config", "file": global_config_files[0] if global_config_files else ""},
-                    surface_data,
-                    target_repo,
-                    require_candidate_sink_match=False,
+            executed_batches += 1
+            g_prompt = _build_global_config_prompt(surface_data, global_config_files, skill_text)
+            g_parsed: dict[str, Any] | None = None
+            g_err: str | None = None
+            for _attempt in range(2):
+                text, _dur, cost, err = _invoke_verify_batch_once(
+                    prompt=g_prompt,
+                    target_repo=llm_cwd,
+                    out_dir=out_dir,
+                    provider=provider,
+                    llm_cmd=llm_cmd,
+                    model=model,
+                    effort=effort,
+                    timeout_str=batch_timeout,
                 )
-                fp = compute_logic_fingerprint(validated, None)
-                loc_file, loc_line = _extract_primary_location(validated, None)
-                validated["fingerprint"] = fp
-                validated["file"] = loc_file
-                validated["line"] = loc_line
-                validated["scope"] = "global-config"
-                findings_by_fp[fp] = validated
-                global_findings.append(validated)
+                if cost is not None:
+                    total_cost += cost
+                    has_cost = True
+                if err is None:
+                    g_parsed = parse_logic_output(text)
+                    g_err = None
+                    break
+                g_err = err
 
-            # Anchor global-config cache on all selected config files + finding trace files
-            anchor_trace = [{"file": fp} for fp in global_config_files] + [
-                st for f in global_findings for st in (f.get("trace") or []) if isinstance(st, dict)
-            ]
-            anchor_file = global_config_files[0] if global_config_files else ""
-            save_verify_cache(
-                db_path,
-                "logic:global-config",
-                {
-                    "status": "reviewed",
-                    "findings": global_findings,
-                    "summary_lines": g_sum[:2],
-                    "trace": anchor_trace,
-                },
-                anchor_file,
-                current_hashes,
-            )
+            if g_err is not None or g_parsed is None:
+                failed_batches += 1
+                global_status = "timeout" if (g_err and "timeout" in g_err.lower()) else "failed"
+                print(f"[WARN][logic] Passe transverse global-config en échec ({global_status}) : {g_err}", file=sys.stderr)
+            else:
+                global_status = "reviewed"
+                g_sum = [ln for ln in g_parsed.get("executive_summary") or [] if ln]
+                summary_lines.extend(g_sum)
+                for raw_f in g_parsed.get("findings") or []:
+                    validated = validate_trace(
+                        raw_f,
+                        {"candidate_id": "global-config", "file": global_config_files[0] if global_config_files else ""},
+                        surface_data,
+                        target_repo,
+                        require_candidate_sink_match=False,
+                    )
+                    fp = compute_logic_fingerprint(validated, None)
+                    loc_file, loc_line = _extract_primary_location(validated, None)
+                    validated["fingerprint"] = fp
+                    validated["file"] = loc_file
+                    validated["line"] = loc_line
+                    validated["scope"] = "global-config"
+                    findings_by_fp[fp] = validated
+                    global_findings.append(validated)
+
+                anchor_trace = [{"file": fp} for fp in global_config_files] + [
+                    st for f in global_findings for st in (f.get("trace") or []) if isinstance(st, dict)
+                ]
+                anchor_file = global_config_files[0] if global_config_files else ""
+                save_verify_cache(
+                    db_path,
+                    global_ckey,
+                    {
+                        "status": "reviewed",
+                        "findings": global_findings,
+                        "summary_lines": g_sum[:2],
+                        "trace": anchor_trace,
+                    },
+                    anchor_file,
+                    current_hashes,
+                )
 
     total_dur = round(time.monotonic() - t_start, 2)
 

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -127,11 +128,12 @@ def format_results_markdown(
 
     lines.extend(
         [
-            "| Cible | Rappel | Précision (code) | Findings affichés | Durée totale | Coût LLM | Détail par classe (rappel) |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
+            "| Cible | Rappel strict (`@CONFIRMED`, ±3) | Rappel souple | Précision (GT / Adjudiquée) | Jaccard | Findings affichés | Durée | Coût LLM | Détail strict par classe |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
         ]
     )
-    tot_hit = 0
+    tot_s_hit = 0
+    tot_l_hit = 0
     tot_exp = 0
     tot_tp = 0
     tot_code = 0
@@ -139,13 +141,15 @@ def format_results_markdown(
     tot_dur = 0.0
 
     for r in rows:
-        sc = r["score"]
+        sc_s = r["score_strict"]
+        sc_l = r["score"]
         run = r["run"]
-        tot_hit += sc["expected_matched"]
-        tot_exp += sc["expected_total"]
-        tot_tp += sc["tp_code_findings"]
-        tot_code += sc["code_findings_total"]
-        tot_disp += sc["displayed_total"]
+        tot_s_hit += sc_s["confirmed_matched"]
+        tot_l_hit += sc_l["expected_matched"]
+        tot_exp += sc_l["expected_total"]
+        tot_tp += sc_l["tp_code_findings"]
+        tot_code += sc_l["code_findings_total"]
+        tot_disp += sc_l["displayed_total"]
         tot_dur += run["duration_s"]
 
         cost = (run.get("llm_metrics") or {}).get("totals", {}).get("cost_usd")
@@ -157,21 +161,32 @@ def format_results_markdown(
         else:
             cost_str = "0 (Phase 1)"
 
+        adj_p = sc_l.get("adjudicated_precision")
+        prec_str = f"{sc_l['precision']*100:.1f}% ({sc_l['tp_code_findings']}/{sc_l['code_findings_total']})"
+        if adj_p is not None:
+            prec_str += f" / **{adj_p*100:.1f}%** ({sc_l['adjudicated_tp']}/{sc_l['adjudicated_tp']+sc_l['adjudicated_fp']})"
+
+        jacc = r.get("jaccard")
+        jacc_str = f"{jacc:.4f}" if isinstance(jacc, (int, float)) else "—"
+
         cls_parts = [
             f"`{c}` {v['matched']}/{v['total']}"
-            for c, v in sc["recall_by_class"].items()
+            for c, v in sc_s["recall_by_class"].items()
         ]
         lines.append(
-            f"| `{sc['target']}` | **{sc['expected_matched']}/{sc['expected_total']}** ({sc['recall']*100:.1f}%) "
-            f"| {sc['precision']*100:.1f}% ({sc['tp_code_findings']}/{sc['code_findings_total']}) "
-            f"| {sc['displayed_total']} | {run['duration_s']:.1f}s | {cost_str} | {', '.join(cls_parts)} |"
+            f"| `{sc_l['target']}` | **{sc_s['confirmed_matched']}/{sc_s['expected_total']}** ({sc_s['recall_confirmed']*100:.1f}%) "
+            f"| {sc_l['expected_matched']}/{sc_l['expected_total']} ({sc_l['recall']*100:.1f}%) "
+            f"| {prec_str} | {jacc_str} "
+            f"| {sc_l['displayed_total']} | {run['duration_s']:.1f}s | {cost_str} | {', '.join(cls_parts)} |"
         )
 
-    glob_rec = (tot_hit / tot_exp * 100.0) if tot_exp else 0.0
+    glob_s_rec = (tot_s_hit / tot_exp * 100.0) if tot_exp else 0.0
+    glob_l_rec = (tot_l_hit / tot_exp * 100.0) if tot_exp else 0.0
     glob_prec = (tot_tp / tot_code * 100.0) if tot_code else 0.0
     lines.append(
-        f"| **TOTAL** | **{tot_hit}/{tot_exp}** ({glob_rec:.1f}%) "
-        f"| **{glob_prec:.1f}%** ({tot_tp}/{tot_code}) | {tot_disp} | {tot_dur:.1f}s | — | — |"
+        f"| **TOTAL** | **{tot_s_hit}/{tot_exp}** ({glob_s_rec:.1f}%) "
+        f"| {tot_l_hit}/{tot_exp} ({glob_l_rec:.1f}%) "
+        f"| **{glob_prec:.1f}%** ({tot_tp}/{tot_code}) | — | {tot_disp} | {tot_dur:.1f}s | — | — |"
     )
     lines.append("")
 
@@ -187,6 +202,14 @@ def format_results_markdown(
             items = ", ".join(f"`{m['expected_id']}` ({m['vuln_class']}, `{m['file']}`)" for m in missed)
             lines.append(f"- **`{sc['target']}`** ({len(missed)} manquées) : {items}")
     lines.append("")
+    lines.append("### Comptes par règle (top 10 code/CI/CD — R11)")
+    lines.append("")
+    for r in rows:
+        top_r = r.get("top_rules") or []
+        if top_r:
+            r_str = ", ".join(f"`{rid}`={cnt}" for rid, cnt in top_r[:10])
+            lines.append(f"- **`{r['score']['target']}`** : {r_str}")
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -200,6 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--llm-model", type=str, default=None, help="Modèle LLM optionnel")
     parser.add_argument("--llm-timeout", type=str, default="15m", help="Timeout par phase LLM")
     parser.add_argument("--cache-dir", type=Path, default=None, help="Dossier de cache temporaire pour les clones (jamais exécutés)")
+    parser.add_argument("--repeat", type=int, default=1, help="Nombre de runs identiques par cible (2 -> calcule l'indice de Jaccard)")
     parser.add_argument("--append-results", action="store_true", help="Ajoute le tableau à bench/RESULTS.md")
     parser.add_argument("--note", type=str, default="", help="Note libre ajoutée à l'entrée RESULTS.md")
     args = parser.parse_args(argv)
@@ -234,34 +258,62 @@ def main(argv: list[str] | None = None) -> int:
             gt_path = BENCH_DIR / gt_rel
             gt_data = json.loads(gt_path.read_text(encoding="utf-8"))
 
+            adj_path = BENCH_DIR / "adjudication" / f"{name}.json"
+            adj_data = json.loads(adj_path.read_text(encoding="utf-8")) if adj_path.is_file() else None
+
             print(f"[bench] Préparation de '{name}' @ {t['commit'][:10]}...")
-            clone_dir = clone_pinned_target(t["repo"], t["commit"], work_root / "repos" / name)
-            out_dir = work_root / "outputs" / f"{name}-{mode}"
-            if out_dir.exists():
-                shutil.rmtree(out_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
+            if t.get("local_path"):
+                clone_dir = (BENCH_DIR / t["local_path"]).resolve()
+            else:
+                clone_dir = clone_pinned_target(t["repo"], t["commit"], work_root / "repos" / name)
+            runs_findings: list[list[dict[str, Any]]] = []
+            run_info: dict[str, Any] = {}
+            repeat_n = max(1, int(args.repeat))
+            for rep in range(repeat_n):
+                out_dir = work_root / "outputs" / (f"{name}-{mode}" if rep == 0 else f"{name}-{mode}-r{rep+1}")
+                if out_dir.exists():
+                    shutil.rmtree(out_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                print(f"[bench] Exécution sec-audit ({mode}, run {rep+1}/{repeat_n}) sur '{name}'...")
+                run_info = run_sec_audit_on_target(
+                    clone_dir,
+                    out_dir,
+                    mode=mode,
+                    llm_provider=args.llm if mode == "full" else None,
+                    llm_model=args.llm_model,
+                    llm_timeout=args.llm_timeout,
+                )
+                compact_path = out_dir / "findings-compact.json"
+                f_list = json.loads(compact_path.read_text(encoding="utf-8")).get("findings") or [] if compact_path.is_file() else []
+                runs_findings.append(f_list)
 
-            print(f"[bench] Exécution sec-audit ({mode}) sur '{name}'...")
-            run_info = run_sec_audit_on_target(
-                clone_dir,
-                out_dir,
-                mode=mode,
-                llm_provider=args.llm if mode == "full" else None,
-                llm_model=args.llm_model,
-                llm_timeout=args.llm_timeout,
-            )
-            compact_path = out_dir / "findings-compact.json"
-            findings = []
-            if compact_path.is_file():
-                findings = json.loads(compact_path.read_text(encoding="utf-8")).get("findings") or []
-
-            sc = score.score_findings(findings, gt_data)
+            findings = runs_findings[0]
+            jacc = score.jaccard_stability(runs_findings[0], runs_findings[1]) if len(runs_findings) >= 2 else None
+            both = score.score_both(findings, gt_data, adjudication=adj_data)
+            sc_s = both["strict"]
+            sc = both["lenient"]
             print(
-                f"[bench] {name}: rappel={sc['expected_matched']}/{sc['expected_total']} ({sc['recall']*100:.1f}%) "
-                f"| précision(code)={sc['precision']*100:.1f}% ({sc['tp_code_findings']}/{sc['code_findings_total']}) "
-                f"| affichés={sc['displayed_total']} | durée={run_info['duration_s']}s"
+                f"[bench] {name}: strict={sc_s['confirmed_matched']}/{sc_s['expected_total']} ({sc_s['recall_confirmed']*100:.1f}%) "
+                f"| souple={sc['expected_matched']}/{sc['expected_total']} ({sc['recall']*100:.1f}%) "
+                f"| précision(gt)={sc['precision']*100:.1f}% "
+                + (f"| jaccard={jacc:.4f} " if jacc is not None else "")
+                + f"| affichés={sc['displayed_total']} | durée={run_info['duration_s']}s"
             )
-            rows.append({"target": t, "run": run_info, "score": sc})
+            code_rule_counts = Counter(
+                str(f.get("rule_id") or "")
+                for f in findings
+                if str(f.get("category") or "") in ("sast", "logic", "dast")
+            )
+            rows.append(
+                {
+                    "target": t,
+                    "run": run_info,
+                    "score": sc,
+                    "score_strict": sc_s,
+                    "jaccard": jacc,
+                    "top_rules": code_rule_counts.most_common(10),
+                }
+            )
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()

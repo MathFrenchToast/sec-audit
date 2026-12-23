@@ -124,9 +124,12 @@ LLM_EFFORT=""
 LLM_TIMEOUT="15m"
 LLM_JOBS="4"
 MAX_CANDIDATES="400"
+TIME_BUDGET=""
 LOGIC_TIME_BUDGET=""
+AUDIT_START_TS="$(date +%s)"
 LLM_ONLY=0
 RESUME=0
+RESUME_VERIFY=0
 SKIP_VERIFY=0
 SKIP_TRIAGE=0
 SKIP_LOGIC=0
@@ -173,10 +176,12 @@ Options LLM CLI headless (Phases 2 & 3 + consolidation finale automatique):
   --llm-model MODEL       Modèle LLM passé au provider (--model / -m)
   --llm-effort LEVEL      Niveau d'effort de raisonnement pour agy (low|medium|high|xhigh|max)
   --llm-timeout DUR       Timeout par phase LLM (défaut: 15m ; ex. 600s, 20m)
+  --time-budget DUR       Budget de temps global aligné ADR-013 (ex. 30m, 45m) partagé entre D4 et D5
   --llm-jobs N            Nombre de lots LLM exécutés en parallèle pour D4/D5 (défaut: 4)
   --max-candidates N      Plafond de candidats priorisés dans candidates.json (défaut: 400)
   --logic-time-budget SEC Budget de temps global optionnel (secondes) pour la revue D5 (défaut: illimité)
   --resume                Reprend automatiquement les phases manquantes ou une session LLM interrompue
+  --resume-verify         Relance uniquement la vérification D4 des candidats non vérifiés (cache SQLite réutilisé) + --finalize
   --llm-only              Ignore la Phase 1 Docker et lance uniquement les phases LLM + --finalize
   --skip-verify           Ignore la vérification parallèle des candidats (D4)
   --skip-triage           Ignore la Phase 2 (01-triage-sast)
@@ -300,6 +305,10 @@ while [[ $# -gt 0 ]]; do
             LLM_TIMEOUT="$2"
             shift 2
             ;;
+        --time-budget)
+            TIME_BUDGET="$2"
+            shift 2
+            ;;
         --llm-jobs)
             LLM_JOBS="$2"
             shift 2
@@ -314,6 +323,13 @@ while [[ $# -gt 0 ]]; do
             ;;
         --resume)
             RESUME=1
+            shift
+            ;;
+        --resume-verify)
+            RESUME_VERIFY=1
+            LLM_ONLY=1
+            SKIP_TRIAGE=1
+            SKIP_LOGIC=1
             shift
             ;;
         --llm-only)
@@ -588,6 +604,26 @@ evaluate_ci_gate() {
     return $?
 }
 
+_remaining_budget_sec() {
+    local ratio="${1:-100}"
+    if [[ -z "${TIME_BUDGET}" ]]; then
+        return 0
+    fi
+    SEC_AUDIT_BUDGET="${TIME_BUDGET}" SEC_AUDIT_START="${AUDIT_START_TS}" SEC_AUDIT_RATIO="${ratio}" python3 - <<'PYEOF'
+import os, re, time
+val = os.environ["SEC_AUDIT_BUDGET"].strip()
+m = re.match(r"^(\d+)(s|m|h)?$", val, re.IGNORECASE)
+if not m:
+    raise SystemExit(0)
+mult = {"s": 1, "m": 60, "h": 3600}[(m.group(2) or "s").lower()]
+total = int(m.group(1)) * mult
+elapsed = int(time.time()) - int(os.environ["SEC_AUDIT_START"])
+rem = max(1, total - elapsed)
+ratio = int(os.environ.get("SEC_AUDIT_RATIO", "100"))
+print(max(1, (rem * ratio) // 100))
+PYEOF
+}
+
 run_verify_candidates() {
     if [[ "${SKIP_VERIFY}" == "1" || "${DRY_RUN_LLM}" == "1" ]]; then
         return 0
@@ -609,6 +645,17 @@ run_verify_candidates() {
         --llm-jobs "${LLM_JOBS}"
         --batch-timeout "${LLM_TIMEOUT}"
     )
+    local verify_budget=""
+    if [[ -n "${TIME_BUDGET}" ]]; then
+        local ratio=50
+        if [[ "${SKIP_LOGIC}" == "1" || "${RESUME_VERIFY}" == "1" ]]; then
+            ratio=100
+        fi
+        verify_budget="$(_remaining_budget_sec "${ratio}")"
+    fi
+    if [[ -n "${verify_budget}" ]]; then
+        verify_args+=(--time-budget-s "${verify_budget}")
+    fi
     if [[ -n "${LLM_PROVIDER}" && "${LLM_PROVIDER}" != "none" ]]; then
         verify_args+=(--provider "${LLM_PROVIDER}")
     fi
@@ -669,8 +716,12 @@ run_guided_logic_audit() {
     if [[ -n "${LLM_EFFORT}" ]]; then
         logic_args+=(--effort "${LLM_EFFORT}")
     fi
-    if [[ -n "${LOGIC_TIME_BUDGET}" ]]; then
-        logic_args+=(--time-budget-s "${LOGIC_TIME_BUDGET}")
+    local effective_logic_budget="${LOGIC_TIME_BUDGET}"
+    if [[ -z "${effective_logic_budget}" && -n "${TIME_BUDGET}" ]]; then
+        effective_logic_budget="$(_remaining_budget_sec 100)"
+    fi
+    if [[ -n "${effective_logic_budget}" ]]; then
+        logic_args+=(--time-budget-s "${effective_logic_budget}")
     fi
     if [[ "${NO_GITIGNORE}" == "1" ]]; then
         logic_args+=(--no-gitignore)

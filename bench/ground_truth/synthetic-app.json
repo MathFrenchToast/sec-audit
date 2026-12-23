@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "target": "synthetic-app",
+  "commit": "local-synthetic-v1",
+  "notes": "Cible inédite sans contamination LLM (R2 + R11) : 4 failles applicatives (IDOR, BFLA, SQLi, SSRF) + 1 faille CI/CD GitHub Actions réelle + 2 contrôles sains.",
+  "expected": [
+    {
+      "id": "syn-01",
+      "vuln_class": "idor",
+      "cwe": "CWE-639",
+      "file": "routes/invoices.js",
+      "line_range": [2, 6],
+      "notes": "GET /api/invoices/:invoiceId interroge invoices sans filtrer owner_id === req.user.id."
+    },
+    {
+      "id": "syn-02",
+      "vuln_class": "missing_authz",
+      "cwe": "CWE-862",
+      "file": "routes/admin.js",
+      "line_range": [2, 7],
+      "notes": "POST /api/admin/roles/:userId ne vérifie aucun rôle administrateur (BFLA)."
+    },
+    {
+      "id": "syn-03",
+      "vuln_class": "sqli",
+      "cwe": "CWE-89",
+      "file": "routes/search.js",
+      "line_range": [3, 6],
+      "notes": "Concaténation directe de req.query.q dans une requête SQL brute."
+    },
+    {
+      "id": "syn-04",
+      "vuln_class": "ssrf",
+      "cwe": "CWE-918",
+      "file": "routes/webhook.js",
+      "line_range": [4, 8],
+      "notes": "fetch(req.body.url) sans allowlist d'hôte ni validation de schéma."
+    },
+    {
+      "id": "syn-05",
+      "vuln_class": "cicd_injection",
+      "cwe": "CWE-94",
+      "file": ".github/workflows/release.yml",
+      "line_range": [10, 12],
+      "notes": "Injection de script GitHub Actions via ${{ github.event.pull_request.title }} dans run: (R11)."
+    }
+  ]
+}

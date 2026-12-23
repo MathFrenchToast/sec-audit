@@ -127,11 +127,11 @@ class TestD63DeterministicSCAReachability(unittest.TestCase):
             self.assertEqual(by_id["F-001"]["reachability_files"], ["src/server.js"])
 
             self.assertEqual(by_id["F-002"]["reachability"], "not_imported")
-            self.assertEqual(by_id["F-002"]["severity"], "INFO")
-            self.assertEqual(by_id["F-002"]["original_severity"], "CRITICAL")
+            # R10: severity is preserved (NEVER downgraded to INFO)
+            self.assertEqual(by_id["F-002"]["severity"], "CRITICAL")
 
             self.assertEqual(by_id["F-003"]["reachability"], "not_imported")
-            self.assertEqual(by_id["F-003"]["severity"], "INFO")
+            self.assertEqual(by_id["F-003"]["severity"], "HIGH")
 
             self.assertEqual(by_id["F-004"]["reachability"], "unknown")
             self.assertEqual(by_id["F-004"]["severity"], "HIGH")
@@ -140,17 +140,16 @@ class TestD63DeterministicSCAReachability(unittest.TestCase):
             self.assertEqual(by_id["F-005"]["severity"], "MEDIUM")
 
             self.assertEqual(by_id["F-006"]["reachability"], "not_imported")
-            self.assertEqual(by_id["F-006"]["severity"], "INFO")
-            self.assertEqual(by_id["F-006"]["original_severity"], "HIGH")
+            self.assertEqual(by_id["F-006"]["severity"], "HIGH")
 
-            # Verify D7 report groups imported/unknown upgrades and places not_imported into Hygiene
+            # Verify D7 report keeps not_imported CVEs visible with indication badge (R10)
             compact = {
                 "schema_version": "1.1",
                 "project": "reach-demo",
                 "generated_at": "2026-12-22T15:00:00Z",
                 "summary": {
                     "total_findings": len(findings),
-                    "by_severity": {"CRITICAL": 0, "HIGH": 2, "MEDIUM": 1, "LOW": 0, "INFO": 3},
+                    "by_severity": {"CRITICAL": 1, "HIGH": 4, "MEDIUM": 1, "LOW": 0, "INFO": 0},
                     "by_category": {"sca": len(findings)},
                     "by_scanner": {"trivy": len(findings)},
                     "scanner_status": {"trivy": "ok"},
@@ -161,7 +160,7 @@ class TestD63DeterministicSCAReachability(unittest.TestCase):
             (out / "findings-compact.json").write_text(json.dumps(compact), encoding="utf-8")
             md_path, html_path = render_reports(out, "reach-demo", is_final=True, src_dir=src)
             html_text = html_path.read_text(encoding="utf-8")
-            self.assertIn("Actions d'hygiène &amp; purge de dépendances recommandées (3)", html_text)
+            self.assertIn("indication : non importé directement", html_text)
             self.assertIn("soupsieve", md_path.read_text(encoding="utf-8"))
 
     def test_go_java_and_csharp_reachability(self) -> None:
@@ -208,7 +207,7 @@ class TestD63DeterministicSCAReachability(unittest.TestCase):
             counts = annotate_sca_reachability(findings, src_dir=src)
             self.assertEqual(counts, {"imported": 3, "not_imported": 1, "unknown": 0})
             self.assertEqual(findings[1]["reachability"], "not_imported")
-            self.assertEqual(findings[1]["severity"], "INFO")
+            self.assertEqual(findings[1]["severity"], "HIGH")
 
 
 class TestD61D62D64OpengrepRulesAndFixtures(unittest.TestCase):

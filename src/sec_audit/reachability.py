@@ -1,13 +1,18 @@
-"""Deterministic SCA reachability analysis before LLM (D6.3, pure Python stdlib).
+"""Deterministic SCA reachability analysis before LLM (D6.3 / R10, pure Python stdlib).
 
 For each vulnerable dependency reported by Trivy (`category == "sca"`), inspects
-application source files (excluding tests) to classify reachability as:
-- `imported`     : package is imported directly in non-test application code;
-- `not_imported` : package is a dev-only or direct manifest dependency never imported
-                   in non-test application code -> downgraded to `INFO` (preserving
-                   `original_severity`) and grouped into "Hygiène" in D7 reports;
-- `unknown`      : transitive dependency not directly imported, or ecosystem source
-                   files absent / package unparsed (keeps original severity safely).
+application source files and configuration files (excluding tests and lockfiles)
+to classify reachability as:
+- `imported`     : package is explicitly imported in non-test application code;
+- `unknown`      : package is referenced as a string in code/config (e.g. template
+                   engines like `ejs`, ORM drivers like `pg` via `postgres`), is a
+                   transitive dependency, or cannot be confirmed unused;
+- `not_imported` : dev-only or direct manifest dependency with zero import and zero
+                   string/config reference in non-test files.
+
+R10 safety invariant: `not_imported` is an **indication only** and NEVER downgrades
+a CVE below `LOW` (original severity is preserved so CRITICAL/HIGH CVEs can never
+be silently masked).
 """
 
 from __future__ import annotations
@@ -19,7 +24,15 @@ from pathlib import Path
 from typing import Any
 
 from sec_audit.issue_db import scan_file_hashes
-from sec_audit.verify import is_test_path
+
+TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|specs?|fixtures?|mocks?)(?:/|$)|(?:\.test\.|\.spec\.|_test\.|^test_)",
+    re.IGNORECASE,
+)
+
+
+def is_test_path(rel_path: str) -> bool:
+    return bool(TEST_PATH_RE.search((rel_path or "").replace("\\", "/")))
 
 # Common PyPI distribution name -> Python import module name mappings
 PYPI_MODULE_ALIASES: dict[str, tuple[str, ...]] = {
@@ -45,6 +58,84 @@ PYPI_MODULE_ALIASES: dict[str, tuple[str, ...]] = {
     "ruamel.yaml": ("ruamel",),
 }
 
+# Packages frequently loaded dynamically by frameworks/ORMs via string/config tokens (R10)
+DYNAMIC_STRING_ALIASES: dict[str, tuple[str, ...]] = {
+    "pg": ("pg", "postgres", "postgresql"),
+    "pg-hstore": ("postgres", "postgresql"),
+    "pg-native": ("postgres", "postgresql"),
+    "mysql": ("mysql",),
+    "mysql2": ("mysql", "mysql2"),
+    "mariadb": ("mariadb",),
+    "sqlite3": ("sqlite", "sqlite3"),
+    "better-sqlite3": ("sqlite", "better-sqlite3"),
+    "tedious": ("mssql", "tedious"),
+    "oracledb": ("oracle", "oracledb"),
+    "ejs": ("ejs",),
+    "pug": ("pug",),
+    "jade": ("jade",),
+    "hbs": ("hbs", "handlebars"),
+    "handlebars": ("handlebars", "hbs"),
+    "swig": ("swig",),
+    "nunjucks": ("nunjucks",),
+    "mustache": ("mustache",),
+    "psycopg2": ("postgres", "postgresql", "psycopg2"),
+    "psycopg2-binary": ("postgres", "postgresql", "psycopg2"),
+    "psycopg": ("postgres", "postgresql", "psycopg"),
+    "pymysql": ("mysql", "pymysql"),
+    "aiomysql": ("mysql", "aiomysql"),
+    "asyncpg": ("postgres", "postgresql", "asyncpg"),
+    "jinja2": ("jinja2", "jinja"),
+}
+
+MANIFEST_AND_LOCK_NAMES = frozenset(
+    {
+        "package.json",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "npm-shrinkwrap.json",
+        "pyproject.toml",
+        "poetry.lock",
+        "pipfile",
+        "pipfile.lock",
+        "uv.lock",
+        "go.mod",
+        "go.sum",
+        "pom.xml",
+        "gradle.lockfile",
+        "packages.lock.json",
+        "packages.config",
+    }
+)
+
+CONFIG_AND_CODE_SUFFIXES = frozenset(
+    {
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".mjs",
+        ".cjs",
+        ".py",
+        ".java",
+        ".kt",
+        ".go",
+        ".cs",
+        ".php",
+        ".rb",
+        ".json",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".properties",
+        ".xml",
+        ".config",
+    }
+)
+
 TRIVY_PKG_RE = re.compile(r"(?:Package|PkgName)\s*:\s*([^\s,\n]+)", re.IGNORECASE)
 TRIVY_INST_RE = re.compile(r"Installed Version\s*:\s*([^\s,\n]+)", re.IGNORECASE)
 TRIVY_FIXED_RE = re.compile(r"Fixed Version\s*:\s*([^\n]+)", re.IGNORECASE)
@@ -63,6 +154,10 @@ GO_QUOTED_PATH_RE = re.compile(r'"([^"]+)"')
 REQ_LINE_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 PYPROJECT_DEP_RE = re.compile(r"""['"]([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?(?:\s*[<>=!~;]|['"])""")
 GO_MOD_REQ_RE = re.compile(r"(?m)^\s*(?:require\s+)?([a-zA-Z0-9._/-]+)\s+v[0-9][^\s]*(.*)$")
+
+# Quoted string literals or YAML/properties key values in code & config (R10)
+STRING_LITERAL_RE = re.compile(r"""['"]([A-Za-z0-9@._/:+-]{2,80})['"]""")
+CONFIG_TOKEN_RE = re.compile(r"""(?m)^\s*[A-Za-z0-9_.-]+\s*[:=]\s*['"]?([A-Za-z0-9@._/:+-]{2,80})['"]?""")
 
 
 def extract_sca_package_meta(finding: dict[str, Any]) -> tuple[str, str, str]:
@@ -136,6 +231,20 @@ def _pypi_candidate_modules(pkg: str) -> set[str]:
     return cands
 
 
+def _string_candidate_tokens(pkg: str) -> set[str]:
+    low = pkg.strip().lower()
+    tokens = {low}
+    if ":" in low:
+        tokens.add(low.split(":", 1)[1])
+    if "/" in low and not low.startswith("@"):
+        tokens.add(low.rsplit("/", 1)[-1])
+    for alias in DYNAMIC_STRING_ALIASES.get(low, ()):
+        tokens.add(alias.lower())
+    for alias in PYPI_MODULE_ALIASES.get(low, ()):
+        tokens.add(alias.lower())
+    return {t for t in tokens if len(t) >= 2}
+
+
 def _parse_manifest_deps(src_root: Path, rel_files: list[str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """Collect direct_deps and dev_only_deps per ecosystem from manifests present in the repository."""
     direct: dict[str, set[str]] = defaultdict(set)
@@ -202,28 +311,63 @@ def _parse_manifest_deps(src_root: Path, rel_files: list[str]) -> tuple[dict[str
     return direct, dev_only
 
 
+def _index_string_tokens(text: str, rel: str, string_refs: dict[str, list[str]]) -> None:
+    """Index quoted strings & config values (including URL schemes like postgres://) for R10 dynamic loading."""
+    found: set[str] = set()
+    for m in STRING_LITERAL_RE.finditer(text):
+        raw = m.group(1).strip().lower()
+        found.add(raw)
+        if "://" in raw:
+            found.add(raw.split("://", 1)[0])
+    for m in CONFIG_TOKEN_RE.finditer(text):
+        raw = m.group(1).strip().lower()
+        found.add(raw)
+        if "://" in raw:
+            found.add(raw.split("://", 1)[0])
+    for tok in found:
+        files = string_refs[tok]
+        if len(files) < 5 and rel not in files:
+            files.append(rel)
+
+
 def collect_repo_imports(src_dir: Path, respect_gitignore: bool = True) -> dict[str, Any]:
-    """Scan non-test source files under src_dir and index imported packages per ecosystem."""
+    """Scan non-test source & config files under src_dir and index imports + string references per ecosystem."""
     src_root = src_dir.resolve()
     all_files = sorted(scan_file_hashes(src_root, respect_gitignore=respect_gitignore).keys())
 
     imports_by_eco: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     scanned_files_by_eco: dict[str, int] = defaultdict(int)
+    string_refs: dict[str, list[str]] = defaultdict(list)
 
     for rel in all_files:
         if is_test_path(rel):
             continue
-        suffix = Path(rel).suffix.lower()
+        p_rel = Path(rel)
+        name_low = p_rel.name.lower()
+        suffix = p_rel.suffix.lower()
         fp = src_root / rel
         if not fp.is_file():
             continue
 
+        is_manifest_or_lock = (
+            name_low in MANIFEST_AND_LOCK_NAMES
+            or (name_low.startswith("requirements") and name_low.endswith(".txt"))
+            or name_low.endswith(".csproj")
+        )
+        should_read = suffix in CONFIG_AND_CODE_SUFFIXES or name_low.startswith(".env")
+        if not should_read:
+            continue
+
+        try:
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+
+        if not is_manifest_or_lock:
+            _index_string_tokens(text, rel, string_refs)
+
         if suffix in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
             scanned_files_by_eco["npm"] += 1
-            try:
-                text = fp.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
             for m in JS_IMPORT_RE.finditer(text):
                 pkg = _normalize_npm_specifier(m.group(1))
                 if pkg and rel not in imports_by_eco["npm"][pkg]:
@@ -231,10 +375,6 @@ def collect_repo_imports(src_dir: Path, respect_gitignore: bool = True) -> dict[
 
         elif suffix == ".py":
             scanned_files_by_eco["pypi"] += 1
-            try:
-                text = fp.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
             for m in PY_IMPORT_RE.finditer(text):
                 for part in m.group(1).split(","):
                     mod = part.strip().split(" ", 1)[0].split(".", 1)[0].strip().lower()
@@ -247,10 +387,6 @@ def collect_repo_imports(src_dir: Path, respect_gitignore: bool = True) -> dict[
 
         elif suffix in (".java", ".kt"):
             scanned_files_by_eco["maven"] += 1
-            try:
-                text = fp.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
             for m in JAVA_IMPORT_RE.finditer(text):
                 imp = m.group(1).strip().lower()
                 if imp and rel not in imports_by_eco["maven"][imp]:
@@ -258,10 +394,6 @@ def collect_repo_imports(src_dir: Path, respect_gitignore: bool = True) -> dict[
 
         elif suffix == ".go":
             scanned_files_by_eco["go"] += 1
-            try:
-                text = fp.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
             for m in GO_SINGLE_IMPORT_RE.finditer(text):
                 imp = m.group(1).strip().lower()
                 if imp and rel not in imports_by_eco["go"][imp]:
@@ -274,10 +406,6 @@ def collect_repo_imports(src_dir: Path, respect_gitignore: bool = True) -> dict[
 
         elif suffix == ".cs":
             scanned_files_by_eco["nuget"] += 1
-            try:
-                text = fp.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
             for m in CS_USING_RE.finditer(text):
                 ns = m.group(1).strip().lower()
                 if ns and rel not in imports_by_eco["nuget"][ns]:
@@ -286,6 +414,7 @@ def collect_repo_imports(src_dir: Path, respect_gitignore: bool = True) -> dict[
     direct_deps, dev_only_deps = _parse_manifest_deps(src_root, all_files)
     return {
         "imports_by_eco": imports_by_eco,
+        "string_refs": string_refs,
         "scanned_files_by_eco": dict(scanned_files_by_eco),
         "direct_deps_by_eco": direct_deps,
         "dev_only_deps_by_eco": dev_only_deps,
@@ -318,7 +447,6 @@ def _match_package_in_imports(eco: str, pkg: str, eco_imports: dict[str, list[st
         return matched
 
     if eco == "maven":
-        # Maven package is typically groupId:artifactId (e.g. org.apache.logging.log4j:log4j-core)
         parts = low.split(":", 1)
         group_tok = parts[0]
         art_tok = parts[1].replace("-", "") if len(parts) == 2 else ""
@@ -342,6 +470,15 @@ def _match_package_in_imports(eco: str, pkg: str, eco_imports: dict[str, list[st
     return []
 
 
+def _match_package_in_strings(pkg: str, string_refs: dict[str, list[str]]) -> list[str]:
+    matched: list[str] = []
+    for tok in _string_candidate_tokens(pkg):
+        for f in string_refs.get(tok) or []:
+            if f not in matched:
+                matched.append(f)
+    return matched[:5]
+
+
 def annotate_sca_reachability(
     findings: list[dict[str, Any]],
     src_dir: Path | None,
@@ -350,15 +487,22 @@ def annotate_sca_reachability(
 ) -> dict[str, int]:
     """Annotate SCA findings with `reachability` (`imported` / `not_imported` / `unknown`).
 
-    Downgrades `not_imported` SCA CVEs to `INFO` (preserving `original_severity`) so D7
-    groups them under "Hygiène" while keeping transitive/unverifiable CVEs intact.
+    Per R10:
+    - Searches explicit imports AND string/config references (dynamic loaders such as `ejs`, `pg`).
+    - When in doubt (string/config match or transitive dep), classifies as `unknown`.
+    - `not_imported` is an **indication only**: NEVER downgrades severity below `LOW`
+      (preserves original severity so CRITICAL/HIGH CVEs are never silently masked).
     """
     counts = {"imported": 0, "not_imported": 0, "unknown": 0}
     sca_findings = [f for f in findings if str(f.get("category") or "") == "sca"]
     if not sca_findings:
         return counts
 
-    repo_index = collect_repo_imports(src_dir, respect_gitignore=respect_gitignore) if (src_dir and src_dir.is_dir()) else None
+    repo_index = (
+        collect_repo_imports(src_dir, respect_gitignore=respect_gitignore)
+        if (src_dir and src_dir.is_dir())
+        else None
+    )
 
     for f in sca_findings:
         pkg, inst, fixed = extract_sca_package_meta(f)
@@ -383,6 +527,18 @@ def annotate_sca_reachability(
             counts["imported"] += 1
             continue
 
+        # R10: check string/config references (e.g. app.set('view engine', 'ejs'), dialect: 'postgres')
+        str_files = _match_package_in_strings(pkg, repo_index.get("string_refs") or {})
+        if str_files:
+            f["reachability"] = "unknown"
+            f["reachability_files"] = str_files
+            f["reachability_note"] = (
+                f"Référence chaîne/configuration détectée pour '{pkg}' ({', '.join(str_files[:3])}) "
+                "— chargement dynamique possible, conservé en statut unknown."
+            )
+            counts["unknown"] += 1
+            continue
+
         scanned_cnt = int(repo_index["scanned_files_by_eco"].get(eco) or 0)
         if scanned_cnt == 0:
             f["reachability"] = "unknown"
@@ -394,17 +550,15 @@ def annotate_sca_reachability(
         is_direct = pkg_key in (repo_index["direct_deps_by_eco"].get(eco) or set())
 
         if is_dev_only or is_direct:
+            # R10: indication only — NEVER downgrade below LOW, preserve original severity!
             f["reachability"] = "not_imported"
-            f["original_severity"] = f.get("severity")
-            f["severity"] = "INFO"
             scope_lbl = "dépendance de développement uniquement" if is_dev_only else "dépendance directe non importée"
             f["reachability_note"] = (
-                f"Paquet '{pkg}' ({scope_lbl}) non importé dans le code applicatif hors tests "
-                "— rétrogradé en INFO (hygiène / purge)."
+                f"Indication : '{pkg}' ({scope_lbl}) sans import ni référence chaîne détectée hors tests "
+                "(sévérité conservée — vérification ou purge recommandée)."
             )
             counts["not_imported"] += 1
         else:
-            # Conservative: transitive dependency in a lockfile may still be called by a direct dependency
             f["reachability"] = "unknown"
             counts["unknown"] += 1
 

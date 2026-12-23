@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from sec_audit.issue_db import _connect, scan_file_hashes
+from sec_audit.normalize import redact_snippet
+from sec_audit.sanitize_workspace import sanitized_llm_workspace
 from sec_audit.llm_runner import (
     OPENCODE_BEST_EFFORT_CONFIG,
     _terminate_process_group,
@@ -32,13 +34,13 @@ from sec_audit.llm_runner import (
 SEVERITY_LEVELS = ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")
 SEVERITY_TO_INDEX = {s: i for i, s in enumerate(SEVERITY_LEVELS)}
 VALID_VERDICTS = frozenset({"CONFIRMED", "REFUTED", "UNCERTAIN"})
-VALID_TRACE_ROLES = frozenset({"entry", "hop", "sink"})
-DEFAULT_BATCH_SIZE = 8
+VALID_TRACE_ROLES = frozenset({"entry", "hop", "sink", "mitigation"})
+DEFAULT_BATCH_SIZE = 5
 DEFAULT_LLM_JOBS = 4
 TRACE_LINE_TOLERANCE = 5
 
 VERIFY_JSON_BLOCK_RE = re.compile(
-    r"```(?:json\s+sec-audit-verify|sec-audit-verify|json)\s*\n(.*?)\n```",
+    r"```(?:json\s+sec-audit-verify|sec-audit-verify|json)\s*\n(.*?)(?:\n```|$)",
     re.DOTALL | re.IGNORECASE,
 )
 
@@ -64,7 +66,7 @@ VERIFY_JSON_SCHEMA = json.dumps(
                         "type": "object",
                         "required": ["role", "file", "line", "note"],
                         "properties": {
-                            "role": {"type": "string", "enum": ["entry", "hop", "sink"]},
+                            "role": {"type": "string", "enum": ["entry", "hop", "sink", "mitigation"]},
                             "file": {"type": "string"},
                             "line": {"type": "integer"},
                             "note": {"type": "string"},
@@ -228,6 +230,51 @@ def validate_trace(
     src_root = src_dir.resolve()
     line_cache: dict[Path, int] = {}
 
+    if raw_verdict == "REFUTED":
+        # R5: REFUTED must cite a validated protective control (`role: mitigation`) on disk, else UNCERTAIN
+        if not trace_list:
+            out["verdict"] = "UNCERTAIN"
+            out["downgrade_reason"] = "REFUTED sans étape 'mitigation' valide sur disque"
+            out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
+            return out
+        mit_validated: list[dict[str, Any]] = []
+        has_mitigation = False
+        for step in trace_list:
+            if not isinstance(step, dict):
+                out["verdict"] = "UNCERTAIN"
+                out["downgrade_reason"] = "étape de trace malformée pour REFUTED"
+                out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
+                return out
+            role = str(step.get("role") or "").strip().lower()
+            if role not in VALID_TRACE_ROLES:
+                out["verdict"] = "UNCERTAIN"
+                out["downgrade_reason"] = f"rôle de trace invalide ({role!r})"
+                out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
+                return out
+            ok, rel_file, err = _validate_single_file_line(step.get("file"), step.get("line"), src_root, line_cache)
+            if not ok:
+                out["verdict"] = "UNCERTAIN"
+                out["downgrade_reason"] = f"mitigation invalide : {err}"
+                out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
+                return out
+            clean_step = {
+                "role": role,
+                "file": rel_file,
+                "line": int(step["line"]),
+                "note": str(step.get("note") or "").strip(),
+            }
+            mit_validated.append(clean_step)
+            if role == "mitigation":
+                has_mitigation = True
+        if not has_mitigation:
+            out["verdict"] = "UNCERTAIN"
+            out["downgrade_reason"] = "REFUTED sans étape 'mitigation' citant le contrôle protecteur"
+            out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
+            return out
+        out["trace"] = mit_validated
+        out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
+        return out
+
     if raw_verdict != "CONFIRMED":
         out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
         return out
@@ -363,8 +410,28 @@ def group_candidates_into_batches(
     return batches
 
 
+def _salvage_json_objects(text: str) -> list[dict[str, Any]]:
+    """Salvage complete JSON verdict objects from a truncated JSON array/text (R3)."""
+    decoder = json.JSONDecoder()
+    rescued: list[dict[str, Any]] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        pos = text.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict) and ("ref" in obj or "verdict" in obj):
+                rescued.append(obj)
+            idx = max(pos + 1, end_idx)
+        except json.JSONDecodeError:
+            idx = pos + 1
+    return rescued
+
+
 def parse_verify_output(raw_text: str) -> list[dict[str, Any]]:
-    """Extract structured verdict list from LLM response (fenced JSON block or raw JSON)."""
+    """Extract structured verdict list from LLM response (fenced JSON block, raw JSON, or salvaged objects)."""
     text = (raw_text or "").strip()
     if not text:
         return []
@@ -380,7 +447,7 @@ def parse_verify_output(raw_text: str) -> list[dict[str, Any]]:
             return [parsed]
     except json.JSONDecodeError:
         pass
-    # Fallback: try to locate first '[' .. last ']'
+    # Fallback 1: locate first '[' .. last ']'
     lo, hi = text.find("["), text.rfind("]")
     if lo != -1 and hi > lo:
         try:
@@ -389,7 +456,41 @@ def parse_verify_output(raw_text: str) -> list[dict[str, Any]]:
                 return [x for x in parsed if isinstance(x, dict)]
         except json.JSONDecodeError:
             pass
-    return []
+    # Fallback 2 (R3): salvage complete JSON verdict objects from truncated output
+    return _salvage_json_objects(candidate_json if m else text)
+
+
+def make_verify_cache_key(
+    item_id: str,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    skill_text: str = "",
+) -> str:
+    """Build composite cache key including skill hash, provider, and model (R5)."""
+    skill_hash = hashlib.sha256(skill_text.encode("utf-8")).hexdigest()[:12]
+    prov = (provider or "custom").strip().lower()
+    mod = (model or "default").strip().lower()
+    return f"{item_id}::{prov}::{mod}::{skill_hash}"
+
+
+def _collect_prompt_injection_files(out_dir: Path) -> set[str]:
+    """Return set of files flagged by CWE-1427 / prompt-injection-comments (R5)."""
+    flagged: set[str] = set()
+    compact_path = out_dir / "findings-compact.json"
+    if compact_path.is_file():
+        try:
+            compact = json.loads(compact_path.read_text(encoding="utf-8"))
+            for f in compact.get("findings") or []:
+                rid = str(f.get("rule_id") or "").lower()
+                cwes = {str(c).upper() for c in (f.get("cwe") or [])}
+                if "prompt-injection" in rid or "CWE-1427" in cwes:
+                    fp = str(f.get("file") or "").strip()
+                    if fp and fp != "N/A":
+                        flagged.add(fp)
+        except (OSError, json.JSONDecodeError):
+            pass
+    return flagged
 
 
 def lookup_verify_cache(
@@ -629,17 +730,19 @@ def verify_candidates(
     batch_size: int = DEFAULT_BATCH_SIZE,
     llm_jobs: int = DEFAULT_LLM_JOBS,
     batch_timeout: str = "5m",
+    time_budget_s: float | None = None,
     respect_gitignore: bool = True,
 ) -> dict[str, Any]:
-    """Run parallel LLM verification over candidates.json with SQLite cache and deterministic trace validation."""
+    """Run parallel LLM verification over candidates.json with bisection retry (R3), SQLite cache, and full unverified tracking (R1)."""
     candidates_path = out_dir / "candidates.json"
     if not candidates_path.is_file():
-        return {"verified": 0, "confirmed": 0, "refuted": 0, "uncertain": 0, "cached": 0, "failed_batches": 0}
+        return {"verified": 0, "confirmed": 0, "refuted": 0, "uncertain": 0, "cached": 0, "failed_batches": 0, "unverified": 0}
 
     candidates_doc = json.loads(candidates_path.read_text(encoding="utf-8"))
     candidates: list[dict[str, Any]] = list(candidates_doc.get("candidates") or [])
+    trimmed_candidates: list[dict[str, Any]] = list(candidates_doc.get("trimmed_candidates") or [])
     if not candidates:
-        return {"verified": 0, "confirmed": 0, "refuted": 0, "uncertain": 0, "cached": 0, "failed_batches": 0}
+        return {"verified": 0, "confirmed": 0, "refuted": 0, "uncertain": 0, "cached": 0, "failed_batches": 0, "unverified": len(trimmed_candidates)}
 
     surface_data: dict[str, Any] | None = None
     surface_path = out_dir / "surface.json"
@@ -654,35 +757,65 @@ def verify_candidates(
 
     current_hashes = scan_file_hashes(target_repo, respect_gitignore=respect_gitignore)
     cand_by_id = {str(c["candidate_id"]): c for c in candidates if c.get("candidate_id")}
+    prompt_injection_files = _collect_prompt_injection_files(out_dir)
 
-    # 1. Check SQLite differential cache first (0 LLM call on unchanged trace files)
+    # 1. Check SQLite differential cache first (keyed by item + provider + model + skill_sha256, R5)
     results_by_id: dict[str, dict[str, Any]] = {}
     to_verify: list[dict[str, Any]] = []
     cached_count = 0
     for c in candidates:
         cid = str(c["candidate_id"])
-        cached = lookup_verify_cache(db_path, cid, current_hashes)
+        ckey = make_verify_cache_key(cid, provider=provider, model=model, skill_text=skill_text)
+        cached = lookup_verify_cache(db_path, ckey, current_hashes)
         if cached is not None:
+            if cached.get("verdict") == "REFUTED" and str(c.get("file") or "") in prompt_injection_files:
+                cached = dict(cached)
+                cached["verdict"] = "UNCERTAIN"
+                cached["downgrade_reason"] = "fichier signalé pour injection de prompt (CWE-1427) : verdict REFUTED interdit"
             results_by_id[cid] = cached
             cached_count += 1
         else:
             to_verify.append(c)
 
-    # 2. Execute uncached batches in parallel with 1 automatic retry per failed batch
+    # 2. Execute uncached batches in parallel with automatic bisection on failure (R3) and optional time budget (R4)
     batches = group_candidates_into_batches(to_verify, batch_size=batch_size)
     failed_batches = 0
+    executed_batches = 0
+    batch_failures: list[dict[str, Any]] = []
+    unverified_reasons: dict[str, str] = {}
     total_cost = 0.0
     has_cost = False
     t_start = time.monotonic()
+    deadline = (t_start + float(time_budget_s)) if (time_budget_s is not None and time_budget_s > 0) else None
+    metrics_lock = threading.Lock()
+    db_lock = threading.Lock()
 
-    def _run_batch(batch_items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float | None, str | None]:
+    def _run_batch_with_bisection(
+        batch_items: list[dict[str, Any]],
+        depth: int = 0,
+    ) -> tuple[list[dict[str, Any]], float | None, list[dict[str, Any]], dict[str, str]]:
+        """Run a batch; on failure/empty JSON split in half (R3) until size 1, recording exact failure reasons."""
+        nonlocal executed_batches
+        if not batch_items:
+            return [], None, [], {}
+
+        if deadline is not None and time.monotonic() >= deadline:
+            return [], None, [], {str(c["candidate_id"]): "time_budget" for c in batch_items}
+
         prompt = _build_batch_prompt(batch_items, surface_data, skill_text)
-        last_err: str | None = None
         cost_acc: float | None = None
-        for attempt in range(2):  # Initial attempt + 1 retry
+        max_attempts = 2 if len(batch_items) == 1 else 1
+        last_err: str | None = None
+        last_raw = ""
+
+        for _attempt in range(max_attempts):
+            if deadline is not None and time.monotonic() >= deadline:
+                return [], cost_acc, [], {str(c["candidate_id"]): "time_budget" for c in batch_items}
+            with metrics_lock:
+                executed_batches += 1
             text, _dur, cost, err = _invoke_verify_batch_once(
                 prompt=prompt,
-                target_repo=target_repo,
+                target_repo=llm_cwd,
                 out_dir=out_dir,
                 provider=provider,
                 llm_cmd=llm_cmd,
@@ -692,50 +825,169 @@ def verify_candidates(
             )
             if cost is not None:
                 cost_acc = (cost_acc or 0.0) + cost
+            last_raw = text or ""
+
             if err is None:
                 parsed = parse_verify_output(text)
-                if parsed:
-                    return parsed, cost_acc, None
+                batch_ids = {str(c["candidate_id"]) for c in batch_items}
+                matched = [v for v in parsed if str(v.get("ref") or "").strip() in batch_ids]
+                if matched:
+                    matched_ids = {str(v.get("ref") or "").strip() for v in matched}
+                    missing_items = [c for c in batch_items if str(c["candidate_id"]) not in matched_ids]
+                    if not missing_items:
+                        return matched, cost_acc, [], {}
+                    # Partial response: retry missing candidates as a smaller follow-up batch (R3)
+                    if depth < 2:
+                        sub_parsed, sub_cost, sub_fails, sub_reasons = _run_batch_with_bisection(
+                            missing_items, depth=depth + 1
+                        )
+                        if sub_cost is not None:
+                            cost_acc = (cost_acc or 0.0) + sub_cost
+                        return matched + sub_parsed, cost_acc, sub_fails, sub_reasons
+                    return (
+                        matched,
+                        cost_acc,
+                        [],
+                        {str(c["candidate_id"]): "omitted_by_llm" for c in missing_items},
+                    )
                 last_err = "sortie JSON vide ou illisible"
             else:
                 last_err = err
-        return [], cost_acc, last_err
 
-    db_lock = threading.Lock()
+        # Batch failed: bisect in half when size > 1 and depth < 3 (R3: 8 -> 4+4 -> 2+2 -> 1+1)
+        if len(batch_items) > 1 and depth < 3:
+            mid = len(batch_items) // 2
+            left_p, left_c, left_f, left_r = _run_batch_with_bisection(batch_items[:mid], depth=depth + 1)
+            right_p, right_c, right_f, right_r = _run_batch_with_bisection(batch_items[mid:], depth=depth + 1)
+            for cval in (left_c, right_c):
+                if cval is not None:
+                    cost_acc = (cost_acc or 0.0) + cval
+            merged_reasons = dict(left_r)
+            merged_reasons.update(right_r)
+            return left_p + right_p, cost_acc, left_f + right_f, merged_reasons
+
+        # Terminal failure on singleton (or max depth reached): record exact cause & redacted excerpt
+        err_text = last_err or "erreur inconnue"
+        reason_tag = "timeout" if "timeout" in err_text.lower() else f"batch_failed:{err_text[:120]}"
+        excerpt = redact_snippet(" ".join(last_raw.split())[:200]) if last_raw else ""
+        fail_entry = {
+            "phase": "verify",
+            "batch_size": len(batch_items),
+            "item_ids": [str(c["candidate_id"]) for c in batch_items],
+            "reason": err_text[:240],
+            "raw_excerpt": excerpt,
+        }
+        return [], cost_acc, [fail_entry], {str(c["candidate_id"]): reason_tag for c in batch_items}
+
     if batches:
-        workers = max(1, min(int(llm_jobs), len(batches)))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            future_map = {pool.submit(_run_batch, b): b for b in batches}
-            for fut in concurrent.futures.as_completed(future_map):
-                batch_items = future_map[fut]
-                try:
-                    parsed_list, b_cost, b_err = fut.result()
-                except Exception as exc:
-                    parsed_list, b_cost, b_err = [], None, str(exc)
+        with sanitized_llm_workspace(target_repo, out_dir=out_dir, respect_gitignore=respect_gitignore) as llm_cwd:
+            workers = max(1, min(int(llm_jobs), len(batches)))
+            next_idx = 0
+            in_flight: dict[concurrent.futures.Future[Any], list[dict[str, Any]]] = {}
 
-                if b_cost is not None:
-                    total_cost += b_cost
-                    has_cost = True
-                if b_err is not None:
-                    failed_batches += 1
-                    print(
-                        f"[WARN][verify] Lot de {len(batch_items)} candidat(s) en échec après relance : {b_err}",
-                        file=sys.stderr,
-                    )
-                    continue
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                while next_idx < len(batches) or in_flight:
+                    while next_idx < len(batches) and len(in_flight) < workers:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            for rem in batches[next_idx:]:
+                                for c in rem:
+                                    unverified_reasons[str(c["candidate_id"])] = "time_budget"
+                            next_idx = len(batches)
+                            break
+                        b = batches[next_idx]
+                        next_idx += 1
+                        in_flight[pool.submit(_run_batch_with_bisection, b, 0)] = b
 
-                for raw_v in parsed_list:
-                    ref_id = str(raw_v.get("ref") or "").strip()
-                    if ref_id not in cand_by_id:
-                        continue
-                    cand = cand_by_id[ref_id]
-                    validated = validate_trace(raw_v, cand, surface_data, target_repo)
-                    validated["fingerprint"] = compute_verified_fingerprint(validated, cand)
-                    results_by_id[ref_id] = validated
-                    with db_lock:
-                        save_verify_cache(db_path, ref_id, validated, str(cand.get("file") or ""), current_hashes)
+                    if not in_flight:
+                        break
+
+                    done, _ = concurrent.futures.wait(in_flight.keys(), return_when=concurrent.futures.FIRST_COMPLETED)
+                    for fut in done:
+                        batch_items = in_flight.pop(fut)
+                        try:
+                            parsed_list, b_cost, b_fails, b_reasons = fut.result()
+                        except Exception as exc:
+                            parsed_list = []
+                            b_cost = None
+                            b_fails = [
+                                {
+                                    "phase": "verify",
+                                    "batch_size": len(batch_items),
+                                    "item_ids": [str(c["candidate_id"]) for c in batch_items],
+                                    "reason": str(exc)[:240],
+                                    "raw_excerpt": "",
+                                }
+                            ]
+                            b_reasons = {str(c["candidate_id"]): f"batch_failed:{str(exc)[:120]}" for c in batch_items}
+
+                        if b_cost is not None:
+                            total_cost += b_cost
+                            has_cost = True
+                        if b_fails:
+                            failed_batches += len(b_fails)
+                            batch_failures.extend(b_fails)
+                            for fe in b_fails:
+                                print(
+                                    f"[WARN][verify] Lot de {fe['batch_size']} candidat(s) en échec après bissection/relance : {fe['reason']}",
+                                    file=sys.stderr,
+                                )
+                        unverified_reasons.update(b_reasons)
+
+                        for raw_v in parsed_list:
+                            ref_id = str(raw_v.get("ref") or "").strip()
+                            if ref_id not in cand_by_id:
+                                continue
+                            cand = cand_by_id[ref_id]
+                            # R6: validate proof traces against the REAL target_repo
+                            validated = validate_trace(raw_v, cand, surface_data, target_repo)
+                            # R5: never allow REFUTED in a file flagged for prompt-injection (CWE-1427)
+                            trace_files_v = {str(cand.get("file") or "")} | {
+                                str(st.get("file") or "") for st in (validated.get("trace") or []) if isinstance(st, dict)
+                            }
+                            if validated.get("verdict") == "REFUTED" and (trace_files_v & prompt_injection_files):
+                                validated["verdict"] = "UNCERTAIN"
+                                validated["downgrade_reason"] = (
+                                    "fichier signalé pour injection de prompt (CWE-1427) : verdict REFUTED interdit"
+                                )
+                            validated["fingerprint"] = compute_verified_fingerprint(validated, cand)
+                            results_by_id[ref_id] = validated
+                            unverified_reasons.pop(ref_id, None)
+                            ckey = make_verify_cache_key(ref_id, provider=provider, model=model, skill_text=skill_text)
+                            with db_lock:
+                                save_verify_cache(db_path, ckey, validated, str(cand.get("file") or ""), current_hashes)
 
     total_dur = round(time.monotonic() - t_start, 2)
+
+    # Build exhaustive unverified candidates list (R1: zero candidate ever vanishes)
+    unverified_list: list[dict[str, Any]] = []
+    for c in candidates:
+        cid = str(c["candidate_id"])
+        if cid in results_by_id:
+            continue
+        unverified_list.append(
+            {
+                "candidate_id": cid,
+                "rule_id": str(c.get("rule_id") or ""),
+                "file": str(c.get("file") or "N/A"),
+                "line": c.get("line"),
+                "cwe": list(c.get("cwe") or []),
+                "message": str(c.get("message") or ""),
+                "reason": unverified_reasons.get(cid, "omitted_by_llm"),
+            }
+        )
+    for tc in trimmed_candidates:
+        if isinstance(tc, dict):
+            unverified_list.append(
+                {
+                    "candidate_id": str(tc.get("candidate_id") or ""),
+                    "rule_id": str(tc.get("rule_id") or ""),
+                    "file": str(tc.get("file") or "N/A"),
+                    "line": tc.get("line"),
+                    "cwe": list(tc.get("cwe") or []),
+                    "message": str(tc.get("message") or ""),
+                    "reason": str(tc.get("reason") or "cap_exceeded"),
+                }
+            )
 
     # 3. Persist verified-candidates.json
     verdicts_list = [results_by_id[c["candidate_id"]] for c in candidates if c["candidate_id"] in results_by_id]
@@ -749,23 +1001,25 @@ def verify_candidates(
         "summary": {
             "total_candidates": len(candidates),
             "verified": len(verdicts_list),
+            "unverified": len(unverified_list),
             "cached": cached_count,
             "confirmed": confirmed_cnt,
             "refuted": refuted_cnt,
             "uncertain": uncertain_cnt,
-            "batches": len(batches),
+            "batches": executed_batches,
             "failed_batches": failed_batches,
             "duration_s": total_dur,
             "cost_usd": round(total_cost, 6) if has_cost else None,
         },
         "verdicts": verdicts_list,
+        "unverified": unverified_list,
     }
     (out_dir / "verified-candidates.json").write_text(
         json.dumps(verified_doc, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
 
-    # 4. Update coverage.json
+    # 4. Update coverage.json (R1 + R3)
     coverage_path = out_dir / "coverage.json"
     coverage = (
         json.loads(coverage_path.read_text(encoding="utf-8"))
@@ -786,9 +1040,13 @@ def verify_candidates(
     cand_cov["confirmed"] = confirmed_cnt
     cand_cov["refuted"] = refuted_cnt
     cand_cov["uncertain"] = uncertain_cnt
+    cand_cov["unverified_count"] = len(unverified_list)
+    cand_cov["unverified"] = unverified_list
     llm_cov = coverage.setdefault("llm", {})
-    llm_cov["batches"] = int(llm_cov.get("batches") or 0) + len(batches)
+    llm_cov["batches"] = int(llm_cov.get("batches") or 0) + executed_batches
     llm_cov["failed_batches"] = int(llm_cov.get("failed_batches") or 0) + failed_batches
+    existing_fails = llm_cov.get("batch_failures") if isinstance(llm_cov.get("batch_failures"), list) else []
+    llm_cov["batch_failures"] = existing_fails + batch_failures
     llm_cov["duration_s"] = round(float(llm_cov.get("duration_s") or 0.0) + total_dur, 2)
     if has_cost:
         llm_cov["cost_usd"] = round(float(llm_cov.get("cost_usd") or 0.0) + total_cost, 6)
@@ -877,6 +1135,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--llm-jobs", type=int, default=DEFAULT_LLM_JOBS)
     parser.add_argument("--batch-timeout", type=str, default="5m")
+    parser.add_argument("--time-budget-s", type=float, default=None)
     parser.add_argument("--no-gitignore", action="store_true")
     args = parser.parse_args(argv)
 
@@ -892,6 +1151,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         llm_jobs=args.llm_jobs,
         batch_timeout=args.batch_timeout,
+        time_budget_s=args.time_budget_s,
         respect_gitignore=not args.no_gitignore,
     )
     return 0

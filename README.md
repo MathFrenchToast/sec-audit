@@ -7,9 +7,9 @@ Il combine :
    * **Gitleaks** (`git` / `dir` avec `--redact`) → secrets dans l'historique ou les fichiers, sans jamais exposer la valeur brute.
    * **Trivy** (`vuln,misconfig,license` + **SBOM CycloneDX**) → CVE dépendances, IaC (Dockerfile, Terraform, Kubernetes), licences et SBOM prêt pour la conformité CRA.
    * **Opengrep** (`opengrep-rules` filtré sécurité + règles custom haute valeur : CWE-532 logs, anti-injection de prompt CWE-1427, **pipelines CI/CD** GitHub Actions/Azure, **supply chain dépôt**, **misconfigs frameworks**) → SAST multi-langages hors ligne.
-   * **Normaliseur SARIF + Atteignabilité SCA déterministe (`D6.3`) + Générateur HTML autonome (`D7`)** → `findings-compact.json` (CVE directes/dev non importées rétrogradées en `INFO` / hygiène avant LLM), `surface.json`, `candidates.json`, `coverage.json`, rapports `.sarif`, `sbom.cdx.json`, `SUMMARY.md` et `audit-report.html` (zéro CDN).
-2. **Une phase agentique structurée (LLM via skills, parallèle et cachée en SQLite)** :
-   * [skills/03-verify-candidates.md](skills/03-verify-candidates.md) → vérification parallèle des candidats D4 avec validation de trace sur disque → `verified-candidates.json`.
+   * **Normaliseur SARIF + Atteignabilité SCA déterministe (`D6.3` / `R10`) + Générateur HTML autonome (`D7`)** → `findings-compact.json` (l'atteignabilité `imported`/`not_imported`/`unknown` est fournie comme **indication** sans jamais masquer ni rétrograder une CVE critique sous `LOW`), `surface.json` (Express/NestJS, Spring, FastAPI/Flask/Django, **C# / ASP.NET Core**), `candidates.json`, `coverage.json`, rapports `.sarif`, `sbom.cdx.json`, `SUMMARY.md` et `audit-report.html` (zéro CDN).
+2. **Une phase agentique structurée (LLM via skills, sur copie assainie R6, parallèle et cachée en SQLite R5)** :
+   * [skills/03-verify-candidates.md](skills/03-verify-candidates.md) → vérification parallèle des candidats D4 avec validation de trace sur disque (`role: mitigation` obligatoire pour `REFUTED`, bissection automatique des lots en échec R3) → `verified-candidates.json`.
    * [skills/01-triage-sast.md](skills/01-triage-sast.md) → triage Vrai/Faux positif et reachability CVE → `TRIAGE.md`.
    * [skills/02-business-logic.md](skills/02-business-logic.md) → revue de logique métier guidée par `surface.json` (lots de ≤ 10 endpoints priorisés + checklist fermée 7 points + passe transverse `global-config`) → `logic-audit.json` + synthèse courte `LOGIC_AUDIT.md` (≤ 10 lignes).
 3. **Une consolidation finale (~5 min)** :
@@ -58,9 +58,11 @@ Options LLM utiles :
 * `--llm-effort LEVEL` : niveau de raisonnement pour `agy` (`low`, `medium`, `high`, `xhigh`, `max`).
 * `--llm-timeout 15m` : timeout par phase LLM (défaut : `15m`).
 * `--llm-jobs 4` : nombre de lots exécutés en parallèle pour la vérification D4 et la revue logique guidée D5 (défaut : `4`).
-* `--max-candidates 400` : plafond de candidats priorisés dans `candidates.json` (défaut : `400`).
-* `--logic-time-budget SEC` : budget de temps global optionnel (en secondes) pour la revue guidée D5 (les lots non démarrés sont tracés `skipped: time_budget` dans `coverage.json`).
+* `--max-candidates 400` : plafond de candidats priorisés dans `candidates.json` (défaut : `400` ; tout candidat non vérifié apparaît dans la section dédiée du rapport avec sa raison).
+* `--time-budget 30m` : budget de temps global (R4, aligné ADR-013 `15–45 min`) partagé entre la vérification D4 et la revue logique D5 ; ce qui dépasse le budget est reporté en `unverified`/`skipped: time_budget`.
+* `--logic-time-budget SEC` : budget de temps spécifique (en secondes) pour la revue guidée D5.
 * `--resume` : **reprise automatique** (saute uniquement les phases dont le `run_id` correspond au run courant, et reprend une conversation `agy`/`claude` interrompue via son `conversation_id`/`session_id`).
+* `--resume-verify` : relance uniquement la vérification des candidats encore non vérifiés (R1) via le cache SQLite, puis reconsolide le rapport.
 * `--llm-only` : ignore la Phase 1 Docker si `findings-compact.json` existe déjà, et relance uniquement les phases LLM + consolidation finale.
 * `--skip-verify` / `--skip-triage` / `--skip-logic` : ignorer sélectivement la vérification D4, la Phase 2 ou la Phase 3.
 * `--require-llm` : fait échouer la commande avec le code `4` si une phase LLM échoue (par défaut, un échec LLM émet un avertissement et poursuit vers la consolidation et le gate).
@@ -180,8 +182,8 @@ Ouvrez `.audit-report/AUDIT_REPORT.html` dans n'importe quel navigateur (aucune 
 
 | Adaptateur | Confinement appliqué par `sec-audit` | Limites connues |
 | :--- | :--- | :--- |
-| **`claude`** | `--restricted --strict-mcp-config --allowedTools Read,Glob,Grep` + `--settings` refusant la lecture des fichiers de secrets (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*.tfstate*`, `.npmrc`, `.pypirc`, `.netrc`) + `--add-dir` si sortie externe. Repli automatique sur `--setting-sources user --strict-mcp-config` avec avertissement si `--restricted` absent. | Dépend de la prise en charge des flags par la version locale de Claude Code. |
-| **`agy`** | `--sandbox` (isolation réseau sortant par défaut + chemins hôte sensibles masqués) + `--settings` éphémère : `write_file(*)`, `read_url(*)` et `read_file` sur fichiers de secrets refusés, liste blanche stricte de commandes (`rg`, `grep`, `ls`, `wc`, `git ls-files/log/show`), refus `cat`/`head`/`tail`/`find`, flags dangereux (`-delete`/`-exec`/`--pre`/`git -c`), redirections/subshells et arguments de fichiers sensibles. | Le répertoire projet reste monté dans le sandbox OS ; l'interdiction d'écriture repose sur les règles de permission d'`agy`. |
+| **`claude`** | Exécution dans une **copie temporaire assainie (R6)** (sans `.git/`, sans fichiers sensibles, valeurs Gitleaks masquées 1:1) + `--restricted --strict-mcp-config --allowedTools Read,Glob,Grep` + `--settings` refusant les fichiers de secrets. Traces validées sur le dépôt réel. | Dépend de la prise en charge des flags par la version locale de Claude Code. |
+| **`agy`** | Exécution dans une **copie temporaire assainie (R6)** + `--sandbox` (isolation réseau) + `--settings` éphémère : `write_file(*)`, `read_url(*)` et `read_file` sur secrets refusés ; liste blanche stricte (`rg`, `grep`, `ls`, `wc`, `git ls-files`), refus `git log`/`git show`/`rg -u`/`--unrestricted`/`--no-ignore`/`cat`/`head`/`tail`/`find`, flags dangereux et redirections/subshells. | L'interdiction d'écriture repose sur les règles de permission d'`agy` et le caractère éphémère de la copie assainie. |
 | **`opencode`** | Exclu de `--llm auto`. Avertissement explicite + injection best-effort de `OPENCODE_CONFIG_CONTENT` (`edit`/`bash`/`shell`/`webfetch` à `deny`). | **Non garanti lecture seule** : peut charger la configuration locale du dépôt audité ; à éviter sur un dépôt non fiable. |
 | **`--llm-cmd`** | **Aucune restriction** appliquée par `sec-audit`. | L'utilisateur est responsable du confinement de sa commande personnalisée. |
 

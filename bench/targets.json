@@ -38,6 +38,18 @@
       "notes": "OWASP NodeGoat (Express + MongoDB : eval/RCE, NoSQLi $where, IDOR, SSRF)."
     },
     {
+      "name": "synthetic-app",
+      "local_path": "synthetic_app",
+      "commit": "local-synthetic-v1",
+      "type": "uncontaminated-synthetic",
+      "languages": ["javascript", "yaml"],
+      "license": "MIT",
+      "approx_size_kb": 12,
+      "ground_truth": "ground_truth/synthetic-app.json",
+      "enabled_default": true,
+      "notes": "Cible inédite sans contamination LLM (R2 + R11) : IDOR, BFLA, SQLi, SSRF, injection CI/CD GHA + 2 endpoints sains."
+    },
+    {
       "name": "owasp-benchmark-java",
       "repo": "https://github.com/OWASP-Benchmark/BenchmarkJava.git",
       "commit": "86d670ff5ef683a73ba81926c7ba69412e77d364",

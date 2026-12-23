@@ -92,20 +92,44 @@ rules:
       - pattern: |
           $REG.allowCredentials(true).allowedOrigins("*")
 
-  # 3. CSRF désactivé
+  # 3. CSRF désactivé (R11: ERROR uniquement hors SessionCreationPolicy.STATELESS)
   - id: sec-audit.framework.spring-csrf-disabled
     languages: [java]
     severity: ERROR
-    message: "Protection CSRF explicitement désactivée dans Spring Security (CWE-352) : vérifiez que l'application est strictement stateless (sans cookie de session)."
+    message: "Protection CSRF explicitement désactivée dans Spring Security sur une configuration non stateless (cookie/session) (CWE-352)."
     metadata:
       category: security
       confidence: HIGH
       cwe:
         - "CWE-352: Cross-Site Request Forgery (CSRF)"
-    pattern-either:
-      - pattern: $HTTP.csrf().disable()
-      - pattern: $HTTP.csrf($C -> $C.disable())
-      - pattern: $HTTP.csrf(AbstractHttpConfigurer::disable)
+    patterns:
+      - pattern-either:
+          - pattern: $HTTP.csrf().disable()
+          - pattern: $HTTP.csrf($C -> $C.disable())
+          - pattern: $HTTP.csrf(AbstractHttpConfigurer::disable)
+      - pattern-not-inside: $X.sessionCreationPolicy(SessionCreationPolicy.STATELESS)
+      - pattern-not-inside: |
+          $RET $METHOD(...) {
+            ...
+            $X.sessionCreationPolicy(SessionCreationPolicy.STATELESS);
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $METHOD(...) {
+            ...
+            $H.sessionManagement($L -> $L.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
+            ...
+          }
+      - pattern-not-inside: |
+          $RET $METHOD(...) {
+            ...
+            $H.sessionManagement($L -> {
+              ...
+              $L.sessionCreationPolicy(SessionCreationPolicy.STATELESS);
+              ...
+            });
+            ...
+          }
 
   - id: sec-audit.framework.django-csrf-exempt
     languages: [python]
@@ -253,3 +277,56 @@ rules:
     pattern-either:
       - pattern: jwt.decode(..., algorithms=[..., "none", ...], ...)
       - pattern: jwt.encode(..., algorithm="none", ...)
+
+  # 8. ASP.NET Core / C# misconfigurations (R7)
+  - id: sec-audit.framework.aspnet-cors-wildcard-credentials
+    languages: [csharp]
+    severity: ERROR
+    message: "Configuration CORS ASP.NET Core permissive (`AllowAnyOrigin` / `SetIsOriginAllowed(_ => true)` avec `AllowCredentials`) (CWE-942)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-942: Permissive Cross-domain Policy with Untrusted Domains"
+    pattern-either:
+      - pattern: $POLICY.AllowAnyOrigin().AllowCredentials()
+      - pattern: $POLICY.SetIsOriginAllowed($X => true).AllowCredentials()
+
+  - id: sec-audit.framework.aspnet-csrf-disabled
+    languages: [csharp]
+    severity: WARNING
+    message: "Attribut `[IgnoreAntiforgeryToken]` détecté dans ASP.NET Core (CWE-352) : désactive la validation anti-CSRF sur l'action/contrôleur."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-352: Cross-Site Request Forgery (CSRF)"
+    pattern: |
+      [IgnoreAntiforgeryToken]
+      public $RET $ACTION(...) { ... }
+
+  - id: sec-audit.framework.aspnet-insecure-cookie
+    languages: [csharp]
+    severity: WARNING
+    message: "Cookie ASP.NET Core configuré sans `HttpOnly` ou avec `CookieSecurePolicy.None` (CWE-614 / CWE-1004)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-614: Sensitive Cookie in HTTPS Session Without 'Secure' Attribute"
+        - "CWE-1004: Sensitive Cookie Without 'HttpOnly' Flag"
+    pattern-either:
+      - pattern: $OPTS.HttpOnly = false
+      - pattern: $OPTS.SecurePolicy = CookieSecurePolicy.None
+      - pattern: $OPTS.Secure = false
+
+  - id: sec-audit.framework.aspnet-jwt-verify-disabled
+    languages: [csharp]
+    severity: ERROR
+    message: "Vérification de signature JWT désactivée (`ValidateIssuerSigningKey = false`) dans ASP.NET Core (CWE-347)."
+    metadata:
+      category: security
+      confidence: HIGH
+      cwe:
+        - "CWE-347: Improper Verification of Cryptographic Signature"
+    pattern: ValidateIssuerSigningKey = false

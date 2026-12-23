@@ -1,0 +1,89 @@
+rules:
+  - id: sec-audit.inventory.aspnet.minimal-api
+    languages: [csharp]
+    severity: INFO
+    message: "endpoint|aspnet|$METHOD|$PATH|$HANDLER"
+    metadata:
+      sec-audit-inventory: endpoint
+      framework: aspnet
+    patterns:
+      - pattern-either:
+          - pattern: $APP.$METHOD($PATH, $HANDLER)
+          - pattern: $APP.$METHOD($PATH, $HANDLER).RequireAuthorization(...)
+          - pattern: $APP.$METHOD($PATH, $HANDLER).AllowAnonymous()
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: "^(MapGet|MapPost|MapPut|MapPatch|MapDelete)$"
+
+  - id: sec-audit.inventory.aspnet.mvc-endpoint
+    languages: [csharp]
+    severity: INFO
+    message: "endpoint|aspnet|$ANN|$PATH|$HANDLER"
+    metadata:
+      sec-audit-inventory: endpoint
+      framework: aspnet
+    patterns:
+      - pattern-either:
+          - pattern: |
+              [$ANN($PATH)]
+              public $RET $HANDLER(...) { ... }
+          - pattern: |
+              [$ANN]
+              public $RET $HANDLER(...) { ... }
+      - metavariable-regex:
+          metavariable: $ANN
+          regex: "^(HttpGet|HttpPost|HttpPut|HttpPatch|HttpDelete)$"
+
+  - id: sec-audit.inventory.aspnet.auth-attribute
+    languages: [csharp]
+    severity: INFO
+    message: "auth_decorator|aspnet|$ANN|$HANDLER"
+    metadata:
+      sec-audit-inventory: auth_decorator
+      framework: aspnet
+    patterns:
+      - pattern-either:
+          - pattern: |
+              [$ANN]
+              public $RET $HANDLER(...) { ... }
+          - pattern: |
+              [$ANN(...)]
+              public $RET $HANDLER(...) { ... }
+          - pattern: |
+              [$ANN]
+              public class $HANDLER { ... }
+          - pattern: |
+              [$ANN]
+              public class $HANDLER : $BASE { ... }
+          - pattern: |
+              [$ANN(...)]
+              public class $HANDLER { ... }
+          - pattern: |
+              [$ANN(...)]
+              public class $HANDLER : $BASE { ... }
+      - metavariable-regex:
+          metavariable: $ANN
+          regex: "^(Authorize)$"
+
+  - id: sec-audit.inventory.aspnet.allow-anonymous
+    languages: [csharp]
+    severity: INFO
+    message: "allow_anonymous|aspnet|AllowAnonymous|$HANDLER"
+    metadata:
+      sec-audit-inventory: allow_anonymous
+      framework: aspnet
+    pattern-either:
+      - pattern: |
+          [AllowAnonymous]
+          public $RET $HANDLER(...) { ... }
+
+  - id: sec-audit.inventory.aspnet.global-auth
+    languages: [csharp]
+    severity: INFO
+    message: "global_auth|aspnet|$APP"
+    metadata:
+      sec-audit-inventory: global_auth
+      framework: aspnet
+    pattern-either:
+      - pattern: $APP.UseAuthentication()
+      - pattern: $APP.UseAuthorization()

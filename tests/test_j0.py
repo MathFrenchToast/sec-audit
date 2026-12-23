@@ -74,6 +74,13 @@ class TestL11AgyAllowlistHardening(unittest.TestCase):
             "rg token .npmrc",
             "rg foo src/ > /tmp/leak.txt",
             "rg $(id) src/",
+            "rg -uuu -i password .",
+            "rg --unrestricted secret .",
+            "rg --no-ignore token .",
+            "git log -n 10 --oneline",
+            "git log -p --all",
+            "git show HEAD:.env",
+            "git show HEAD:src/app.py",
         ]
         for cmd in blocked_commands:
             with self.subTest(cmd=cmd):
@@ -92,8 +99,6 @@ class TestL11AgyAllowlistHardening(unittest.TestCase):
             "ls -la src/",
             "wc -l src/app.py",
             "git ls-files",
-            "git log -n 10 --oneline",
-            "git show HEAD:src/app.py",
         ]
         for cmd in allowed_commands:
             with self.subTest(cmd=cmd):

@@ -53,6 +53,59 @@ TRIAGE_LABELS = {
 }
 
 
+PINNING_HYGIENE_RULE_TOKENS = (
+    "sec-audit.cicd.gha-unpinned-action",
+    "sec-audit.cicd.azdo-unpinned-task",
+    "sec-audit.supply-chain.dockerfile-unpinned-base-image",
+)
+
+NON_APP_STACK_LANGS = frozenset({"html", "yaml", "dockerfile", "sql", "makefile", "terraform"})
+
+
+def is_pinning_hygiene_finding(finding: dict[str, Any]) -> bool:
+    rid = str(finding.get("rule_id") or "")
+    return any(tok in rid for tok in PINNING_HYGIENE_RULE_TOKENS)
+
+
+def group_pinning_hygiene(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group CI/CD and Dockerfile pinning findings per file in Hygiene (R11)."""
+    by_file: dict[tuple[str, str], dict[str, Any]] = {}
+    for f in findings:
+        if not is_pinning_hygiene_finding(f):
+            continue
+        fp = str(f.get("file") or "N/A")
+        rid = str(f.get("rule_id") or "")
+        short_rule = rid.split("sec-audit.")[-1] if "sec-audit." in rid else rid
+        key = (fp, short_rule)
+        entry = by_file.get(key)
+        if entry is None:
+            entry = {"file": fp, "rule": short_rule, "count": 0, "lines": []}
+            by_file[key] = entry
+        entry["count"] += 1
+        if isinstance(f.get("line"), int):
+            entry["lines"].append(int(f["line"]))
+    return sorted(by_file.values(), key=lambda x: (-x["count"], x["file"], x["rule"]))
+
+
+def _detect_uncovered_app_stacks(surface: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return application programming languages in surface.json with inventory_supported == False (R7)."""
+    if not isinstance(surface, dict):
+        return []
+    langs = surface.get("languages")
+    if not isinstance(langs, list):
+        return []
+    uncovered: list[dict[str, Any]] = []
+    for item in langs:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip().lower()
+        if not name or name in NON_APP_STACK_LANGS:
+            continue
+        if item.get("inventory_supported") is False and int(item.get("files") or 0) > 0:
+            uncovered.append({"name": name, "files": int(item.get("files") or 0), "pct": float(item.get("pct") or 0.0)})
+    return uncovered
+
+
 def _strip_triage_json_block(md_text: str) -> str:
     return TRIAGE_JSON_BLOCK_RE.sub("\n", md_text).strip()
 
@@ -283,16 +336,12 @@ def _collect_detection_findings(
 
 
 def group_sca_dependencies(findings: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Deterministically group SCA CVEs into actionable upgrade recommendations + hygiene items (D7)."""
+    """Deterministically group SCA CVEs into actionable upgrade recommendations + hygiene items (D7 / R10)."""
     upgrade_groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     hygiene_items: list[dict[str, Any]] = []
 
     for f in findings:
-        is_hygiene = (
-            str(f.get("triage_status") or "") == "LLM_HYGIENE_ACTION"
-            or str(f.get("reachability") or "").lower() == "not_imported"
-        )
-        if is_hygiene:
+        if str(f.get("triage_status") or "") == "LLM_HYGIENE_ACTION":
             hygiene_items.append(f)
             if str(f.get("category") or "") == "sca":
                 continue
@@ -337,6 +386,7 @@ def group_sca_dependencies(findings: list[dict[str, Any]]) -> tuple[list[dict[st
                 "cves": [],
                 "by_severity": defaultdict(int),
                 "files": set(),
+                "reachability": set(),
             }
             upgrade_groups[gkey] = grp
 
@@ -347,10 +397,14 @@ def group_sca_dependencies(findings: list[dict[str, Any]]) -> tuple[list[dict[st
         grp["by_severity"][sev] += 1
         if f.get("file"):
             grp["files"].add(str(f["file"]))
+        if f.get("reachability"):
+            grp["reachability"].add(str(f["reachability"]))
 
     grouped_list: list[dict[str, Any]] = []
     for grp in upgrade_groups.values():
         by_sev = dict(grp["by_severity"])
+        reach_set = grp["reachability"]
+        reach_label = "imported" if "imported" in reach_set else ("not_imported" if reach_set == {"not_imported"} else "unknown")
         grouped_list.append(
             {
                 "package": grp["package"],
@@ -360,6 +414,7 @@ def group_sca_dependencies(findings: list[dict[str, Any]]) -> tuple[list[dict[st
                 "cves": sorted(grp["cves"]),
                 "by_severity": by_sev,
                 "files": sorted(grp["files"]),
+                "reachability": reach_label,
             }
         )
 
@@ -502,7 +557,9 @@ def _build_coverage_summary_data(
     cand_total = int(cand_cov.get("total") or 0)
     cand_verified = int(cand_cov.get("verified") or 0)
     cand_dropped_list = cand_cov.get("dropped") if isinstance(cand_cov.get("dropped"), list) else []
-    cand_dropped_count = int(cand_cov.get("dropped_count") or len(cand_dropped_list))
+    cand_dropped_count = int(cand_cov.get("dropped_count") or cand_cov.get("trimmed_count") or len(cand_dropped_list))
+    cand_unverified_list = cand_cov.get("unverified") if isinstance(cand_cov.get("unverified"), list) else []
+    cand_unverified_count = int(cand_cov.get("unverified_count") or len(cand_unverified_list))
 
     langs_without_rules = list(cov.get("languages_without_rules") or [])
     if not langs_without_rules and isinstance(surf.get("languages"), list):
@@ -528,11 +585,13 @@ def _build_coverage_summary_data(
     llm_cov = cov.get("llm") if isinstance(cov.get("llm"), dict) else {}
     llm_batches = int(llm_cov.get("batches") or 0)
     llm_failed_batches = int(llm_cov.get("failed_batches") or 0)
+    llm_batch_failures = llm_cov.get("batch_failures") if isinstance(llm_cov.get("batch_failures"), list) else []
 
     one_line = (
         f"{ep_reviewed}/{ep_total} endpoints revus, "
-        f"{cand_verified}/{cand_total} candidats vérifiés, "
-        f"{len(langs_without_rules)} langage(s) sans règles"
+        f"{cand_verified}/{cand_total} candidats vérifiés"
+        + (f" ({cand_unverified_count} non vérifié(s))" if cand_unverified_count > 0 else "")
+        + f", {len(langs_without_rules)} langage(s) sans règles"
     )
     if llm_failed_batches > 0:
         one_line += f", {llm_failed_batches} lot(s) LLM en échec"
@@ -547,11 +606,14 @@ def _build_coverage_summary_data(
         "candidates_verified": cand_verified,
         "candidates_dropped_count": cand_dropped_count,
         "candidates_dropped": cand_dropped_list,
+        "candidates_unverified_count": cand_unverified_count,
+        "candidates_unverified": cand_unverified_list,
         "languages_without_rules": langs_without_rules,
         "files_in_error": files_in_error,
         "excluded_paths": excluded_paths,
         "llm_batches": llm_batches,
         "llm_failed_batches": llm_failed_batches,
+        "llm_batch_failures": llm_batch_failures,
     }
 
 
@@ -672,6 +734,8 @@ def render_markdown_summary(
     total_dur, total_cost, total_tokens = _compute_duration_and_cost(data, llm_metrics, coverage)
     cov_view = _build_coverage_summary_data(data, coverage, surface, logic_data, confirmed, uncertain)
     dep_groups, hygiene_findings = group_sca_dependencies(findings)
+    pinning_groups = group_pinning_hygiene(findings)
+    uncovered_stacks = _detect_uncovered_app_stacks(surface)
 
     title = f"# Rapport d'audit de sécurité — {data.get('project', 'Projet')}"
     if not is_final:
@@ -694,6 +758,16 @@ def render_markdown_summary(
         + ", ".join(f"`{k}`={v}" for k, v in (summary.get("scanner_status") or {}).items()),
         "",
     ]
+
+    if uncovered_stacks:
+        stack_desc = ", ".join(f"`{s['name']}` ({s['files']} fichier(s), {s['pct']:.1f} %)" for s in uncovered_stacks)
+        lines.extend(
+            [
+                f"> **Attention — Stack(s) non couverte(s) par l'inventaire d'endpoints (R7)** : {stack_desc}. "
+                "Les scanners Phase 1 (Trivy/Gitleaks/Opengrep) s'exécutent normalement, mais la cartographie `surface.json` et la revue guidée D5 peuvent être partielles sur ces langages.",
+                "",
+            ]
+        )
 
     # 2. Failles confirmées
     lines.extend([f"## Failles confirmées ({len(confirmed)})", ""])
@@ -743,6 +817,29 @@ def render_markdown_summary(
             lines.append(f"| **{item['severity']}** | `{item['vuln_class']}` | `{loc}` | {reason} |")
         lines.append("")
 
+    # 3b. Candidats non vérifiés (R1: aucun candidat ne disparaît)
+    unverified_cands = cov_view["candidates_unverified"]
+    lines.extend([f"## Candidats non vérifiés ({len(unverified_cands)})", ""])
+    if not unverified_cands:
+        lines.append("_Tous les candidats générés ont été vérifiés._")
+        lines.append("")
+    else:
+        lines.append("_Relancez avec `sec-audit --resume-verify --llm <provider> <repo>` pour vérifier les candidats restants._")
+        lines.append("")
+        lines.append("| ID | Règle | Fichier:Ligne | CWE | Raison | Message |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+        for uc in unverified_cands:
+            if not isinstance(uc, dict):
+                continue
+            loc = f"{uc.get('file', 'N/A')}:{uc['line']}" if uc.get("line") else str(uc.get("file", "N/A"))
+            cwes = ", ".join(uc.get("cwe") or []) or "—"
+            reason = str(uc.get("reason") or "no_llm").replace("|", "\\|")
+            msg = str(uc.get("message") or "").replace("|", "\\|")[:140]
+            lines.append(
+                f"| `{uc.get('candidate_id', '')}` | `{uc.get('rule_id', '')}` | `{loc}` | {cwes} | `{reason}` | {msg} |"
+            )
+        lines.append("")
+
     # 4. Dépendances (regroupement + hygiène)
     lines.extend(["## Dépendances", ""])
     if dep_groups:
@@ -755,9 +852,10 @@ def render_markdown_summary(
                 if g["by_severity"].get(s, 0) > 0
             ]
             sev_detail = f" (dont {', '.join(sev_parts)})" if sev_parts else ""
+            reach_hint = " — _indication : non importé directement_" if g.get("reachability") == "not_imported" else ""
             lines.append(
                 f"- Mettre à jour **`{g['package']}`** de `{g['installed_version']}` vers `{g['fixed_version']}` "
-                f"corrige **{g['cve_count']} CVE**{sev_detail} : {', '.join(f'`{c}`' for c in g['cves'][:8])}"
+                f"corrige **{g['cve_count']} CVE**{sev_detail}{reach_hint} : {', '.join(f'`{c}`' for c in g['cves'][:8])}"
             )
         lines.append("")
     else:
@@ -777,6 +875,21 @@ def render_markdown_summary(
             loc = f"{hf.get('file', 'N/A')}:{hf['line']}" if hf.get("line") else str(hf.get("file", "N/A"))
             reason = hf.get("triage_reason") or hf.get("message") or ""
             lines.append(f"- `{hf.get('id', '')}` (**{hf.get('severity', '')}**) `{hf.get('rule_id', '')}` (`{loc}`) — {reason}")
+        lines.append("")
+
+    if pinning_groups:
+        lines.extend(
+            [
+                f"### Hygiène d'épinglage CI/CD & Docker par fichier ({sum(p['count'] for p in pinning_groups)} occurrence(s) sur {len(pinning_groups)} fichier(s))",
+                "",
+            ]
+        )
+        for pg in pinning_groups:
+            ln_preview = ", ".join(str(x) for x in sorted(set(pg["lines"]))[:8])
+            lines.append(
+                f"- `{pg['file']}` (`{pg['rule']}`) : **{pg['count']}** élément(s) non épinglé(s)"
+                + (f" (lignes {ln_preview})" if ln_preview else "")
+            )
         lines.append("")
 
     # 5. Carte de couverture (OBLIGATOIRE même vide)
@@ -804,7 +917,18 @@ def render_markdown_summary(
                 else "Aucune"
             ),
             f"- **Candidats coupés par le plafond** : **{cov_view['candidates_dropped_count']}**",
+            f"- **Candidats non vérifiés** : **{cov_view['candidates_unverified_count']}**",
             f"- **Lots LLM en échec** : **{cov_view['llm_failed_batches']}** / {cov_view['llm_batches']} lot(s)",
+        ]
+    )
+    if cov_view["llm_batch_failures"]:
+        for bf in cov_view["llm_batch_failures"][:10]:
+            if isinstance(bf, dict):
+                lines.append(
+                    f"  - Lot `{bf.get('phase', 'llm')}` ({bf.get('batch_size', '?')} élément(s)) : `{bf.get('reason', 'erreur')}`"
+                )
+    lines.extend(
+        [
             "",
             "### Endpoints inventoriés",
             "",
@@ -1041,7 +1165,11 @@ def _render_uncertain_html(uncertain: list[dict[str, Any]]) -> str:
     )
 
 
-def _render_dependencies_html(dep_groups: list[dict[str, Any]], hygiene_findings: list[dict[str, Any]]) -> str:
+def _render_dependencies_html(
+    dep_groups: list[dict[str, Any]],
+    hygiene_findings: list[dict[str, Any]],
+    pinning_groups: list[dict[str, Any]] | None = None,
+) -> str:
     parts: list[str] = []
     if dep_groups:
         items = []
@@ -1052,11 +1180,16 @@ def _render_dependencies_html(dep_groups: list[dict[str, Any]], hygiene_findings
                 if g["by_severity"].get(s, 0) > 0
             )
             cves = ", ".join(f"<code>{html.escape(c, quote=True)}</code>" for c in g["cves"][:8])
+            reach_badge = (
+                ' <span class="tag">indication : non importé directement</span>'
+                if g.get("reachability") == "not_imported"
+                else ""
+            )
             items.append(
                 f"<li>Mettre à jour <code>{html.escape(g['package'], quote=True)}</code> "
                 f"de <code>{html.escape(g['installed_version'], quote=True)}</code> "
                 f"vers <code>{html.escape(g['fixed_version'], quote=True)}</code> "
-                f"corrige <strong>{int(g['cve_count'])} CVE</strong> {sev_badges}"
+                f"corrige <strong>{int(g['cve_count'])} CVE</strong> {sev_badges}{reach_badge}"
                 f"{f' — {cves}' if cves else ''}</li>"
             )
         parts.append(f"<h3>Mises à jour recommandées</h3><ul>{''.join(items)}</ul>")
@@ -1079,7 +1212,54 @@ def _render_dependencies_html(dep_groups: list[dict[str, Any]], hygiene_findings
             f"<ul>{hygiene_items}</ul>"
             f"</div>"
         )
+    if pinning_groups:
+        pin_items = "".join(
+            f"<li><code>{html.escape(str(pg['file']), quote=True)}</code> "
+            f'<span class="tag">{html.escape(str(pg["rule"]), quote=True)}</span> — '
+            f"<strong>{int(pg['count'])}</strong> élément(s) non épinglé(s)</li>"
+            for pg in pinning_groups
+        )
+        parts.append(
+            f'<div class="hygiene-box">'
+            f"<h3>Hygiène d'épinglage CI/CD &amp; Docker par fichier ({sum(p['count'] for p in pinning_groups)} occurrence(s))</h3>"
+            f"<ul>{pin_items}</ul>"
+            f"</div>"
+        )
     return "".join(parts)
+
+
+def _render_unverified_candidates_html(unverified: list[dict[str, Any]]) -> str:
+    """Render R1 'Candidats non vérifiés' section so zero candidate ever vanishes."""
+    if not unverified:
+        return '<p class="muted">Tous les candidats générés ont été vérifiés.</p>'
+    rows: list[str] = []
+    for uc in unverified:
+        if not isinstance(uc, dict):
+            continue
+        cid = html.escape(str(uc.get("candidate_id") or ""), quote=True)
+        rid = html.escape(str(uc.get("rule_id") or ""), quote=True)
+        loc_raw = f"{uc.get('file', 'N/A')}:{uc['line']}" if uc.get("line") else str(uc.get("file", "N/A"))
+        loc = html.escape(loc_raw, quote=True)
+        cwes = html.escape(", ".join(uc.get("cwe") or []) or "—", quote=True)
+        reason = html.escape(str(uc.get("reason") or "no_llm"), quote=True)
+        msg = html.escape(str(uc.get("message") or "")[:180], quote=True)
+        rows.append(
+            f"<tr>"
+            f"<td><code>{cid}</code></td>"
+            f"<td><code>{rid}</code></td>"
+            f"<td><code>{loc}</code></td>"
+            f"<td><span class=\"tag\">{cwes}</span></td>"
+            f"<td><span class=\"badge triage-confirm\">{reason}</span></td>"
+            f"<td>{msg}</td>"
+            f"</tr>"
+        )
+    return (
+        '<p class="subtitle" style="margin-bottom:10px">Utilisez <code>sec-audit --resume-verify --llm &lt;provider&gt; &lt;repo&gt;</code> '
+        "pour vérifier uniquement les candidats restants (cache SQLite conservé).</p>"
+        '<div class="table-wrap"><table><thead>'
+        "<tr><th>ID</th><th>Règle</th><th>Fichier:Ligne</th><th>CWE</th><th>Raison</th><th>Message</th></tr>"
+        f"</thead><tbody>{''.join(rows)}</tbody></table></div>"
+    )
 
 
 def _render_coverage_map_html(cov_view: dict[str, Any]) -> str:
@@ -1146,6 +1326,22 @@ def _render_coverage_map_html(cov_view: dict[str, Any]) -> str:
     failed_b = int(cov_view["llm_failed_batches"])
     total_b = int(cov_view["llm_batches"])
     failed_cls = "c-crit" if failed_b > 0 else "c-low"
+    fail_details_html = ""
+    if cov_view["llm_batch_failures"]:
+        f_items = "".join(
+            f"<li><code>{html.escape(str(bf.get('phase', 'llm')), quote=True)}</code> "
+            f"({int(bf.get('batch_size') or 0)} élément(s)) : "
+            f"<strong>{html.escape(str(bf.get('reason', 'erreur')), quote=True)}</strong>"
+            + (
+                f" — <code>{html.escape(str(bf['raw_excerpt'])[:120], quote=True)}</code>"
+                if bf.get("raw_excerpt")
+                else ""
+            )
+            + "</li>"
+            for bf in cov_view["llm_batch_failures"][:15]
+            if isinstance(bf, dict)
+        )
+        fail_details_html = f"<details style=\"margin-top:8px\"><summary>Causes des lots LLM en échec ({len(cov_view['llm_batch_failures'])})</summary><ul>{f_items}</ul></details>"
 
     return f"""
   <section class="panel" id="coverage-map">
@@ -1153,9 +1349,11 @@ def _render_coverage_map_html(cov_view: dict[str, Any]) -> str:
     <p class="subtitle" style="margin-bottom:14px">{html.escape(cov_view["one_line"], quote=True)}</p>
     <div class="meta-row">
       <div><strong>Candidats coupés par le plafond :</strong> {dropped_cnt}</div>
+      <div><strong>Candidats non vérifiés :</strong> {int(cov_view["candidates_unverified_count"])}</div>
       <div><strong>Lots LLM en échec :</strong> <span class="{failed_cls}">{failed_b}</span> / {total_b}</div>
     </div>
     {dropped_detail}
+    {fail_details_html}
     <div class="cov-grid">
       <div><strong>Langages sans règles :</strong> <div class="tags" style="margin-top:6px">{langs_html}</div></div>
       <div><strong>Exclusions appliquées :</strong> <div class="tags" style="margin-top:6px">{excl_html}</div></div>
@@ -1203,6 +1401,8 @@ def render_autonomous_html(
     total_dur, total_cost, total_tokens = _compute_duration_and_cost(data, llm_metrics, coverage)
     cov_view = _build_coverage_summary_data(data, coverage, surface, logic_data, confirmed, uncertain)
     dep_groups, hygiene_findings = group_sca_dependencies(findings)
+    pinning_groups = group_pinning_hygiene(findings)
+    uncovered_stacks = _detect_uncovered_app_stacks(surface)
 
     rows_html: list[str] = []
     pure_fp_count = 0
@@ -1362,8 +1562,21 @@ def render_autonomous_html(
     cost_display = f"${total_cost:.4f}" if total_cost is not None else ("$0.00" if total_tokens == 0 else "N/A")
     confirmed_html = _render_confirmed_cards_html(confirmed, src_dir=src_dir)
     uncertain_html = _render_uncertain_html(uncertain)
-    deps_html = _render_dependencies_html(dep_groups, hygiene_findings)
+    unverified_html = _render_unverified_candidates_html(cov_view["candidates_unverified"])
+    deps_html = _render_dependencies_html(dep_groups, hygiene_findings, pinning_groups=pinning_groups)
     coverage_html = _render_coverage_map_html(cov_view)
+    uncovered_banner_html = ""
+    if uncovered_stacks:
+        st_tags = ", ".join(
+            f"<code>{html.escape(s['name'], quote=True)}</code> ({int(s['files'])} fichier(s), {s['pct']:.1f} %)"
+            for s in uncovered_stacks
+        )
+        uncovered_banner_html = (
+            '<div class="hygiene-box" id="uncovered-stack-banner" style="margin-top:0;margin-bottom:18px">'
+            f"<strong>Stack(s) non couverte(s) par l'inventaire d'endpoints (R7) :</strong> {st_tags}. "
+            "La cartographie <code>surface.json</code> et la revue guidée D5 peuvent être partielles sur ces langages."
+            "</div>"
+        )
 
     return f"""<!DOCTYPE html>
 <html lang="fr">
@@ -1489,6 +1702,7 @@ def render_autonomous_html(
     <div><strong>Couverture :</strong> {html.escape(cov_view["one_line"], quote=True)}</div>
     <div><strong>Durée :</strong> {total_dur:.1f}s &nbsp;|&nbsp; <strong>Coût LLM :</strong> {html.escape(cost_display, quote=True)}{f" ({_format_int(total_tokens)} tok)" if total_tokens else ""}</div>
   </div>
+  {uncovered_banner_html}
 
   <div class="grid">
     <div class="card"><div class="val c-crit">{confirmed_by_sev['CRITICAL']}</div><div class="lbl">Confirmées Critical</div></div>
@@ -1511,6 +1725,11 @@ def render_autonomous_html(
   <section class="panel" id="uncertain-findings">
     <h2>À confirmer ({len(uncertain)})</h2>
     {uncertain_html}
+  </section>
+
+  <section class="panel" id="unverified-candidates">
+    <h2>Candidats non vérifiés ({int(cov_view["candidates_unverified_count"])})</h2>
+    {unverified_html}
   </section>
 
   <section class="panel" id="dependencies">

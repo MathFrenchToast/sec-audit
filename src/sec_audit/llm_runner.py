@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from sec_audit.issue_db import extract_llm_output_meta
+from sec_audit.sanitize_workspace import sanitized_llm_workspace
 
 PROVIDERS = ("agy", "claude", "opencode")
 AUTO_PROVIDERS = ("agy", "claude")  # P0-4: opencode is never auto-selected (no verified read-only sandbox)
@@ -43,8 +44,6 @@ AGY_ALLOWED_COMMANDS = (
     "command(ls)",
     "command(wc)",
     "command(git ls-files)",
-    "command(git log)",
-    "command(git show)",
 )
 
 AGY_DENIED_RULES = (
@@ -69,9 +68,11 @@ AGY_DENIED_RULES = (
     "command(head)",
     "command(tail)",
     "command(find)",
-    # L1-1: full-line RE2-compatible regex denies (no \b before '-', blocks flags & secret file args)
+    # L1-1 / R6: full-line RE2-compatible regex denies (no \b before '-', blocks flags, unrestricted rg & secret file args)
+    "command(git log)",
+    "command(git show)",
     "command(regex:.*(?:^|\\s)-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(?:\\s|$|=).*)",
-    "command(regex:.*(?:^|\\s)--pre(?:-glob)?(?:\\s|$|=).*)",
+    "command(regex:.*(?:^|\\s)(?:--pre(?:-glob)?|--unrestricted|--no-ignore|-u+)(?:\\s|$|=).*)",
     "command(regex:.*(?:^|\\s)git\\s+.*(?:-c(?:\\s|$)|--config-env(?:\\s|$|=)|--output(?:\\s|$|=)|--ext-diff(?:\\s|$)|--textconv(?:\\s|$)).*)",
     "command(regex:.*[><].*)",
     "command(regex:.*\\$\\(.*)",
@@ -614,7 +615,10 @@ def invoke_llm_phase(
         prompt = build_phase_prompt(skill_path, phase, target_repo, out_dir, full_audit=full_audit)
         resume_conversation_id = None
 
-    with tempfile.NamedTemporaryFile("w", prefix=f"sec-audit-{phase}-", suffix=".md", encoding="utf-8", delete=True) as tf:
+    with (
+        sanitized_llm_workspace(target_repo, out_dir=out_dir) as llm_cwd,
+        tempfile.NamedTemporaryFile("w", prefix=f"sec-audit-{phase}-", suffix=".md", encoding="utf-8", delete=True) as tf,
+    ):
         tf.write(prompt)
         tf.flush()
         prompt_path = Path(tf.name)
@@ -623,7 +627,7 @@ def invoke_llm_phase(
             provider=resolved_provider,
             llm_cmd=llm_cmd,
             prompt=prompt,
-            target_repo=target_repo,
+            target_repo=llm_cwd,
             out_dir=out_dir,
             model=model,
             effort=effort,
@@ -691,7 +695,7 @@ def invoke_llm_phase(
 
             proc_p = subprocess.Popen(
                 cmd,
-                cwd=str(target_repo),
+                cwd=str(llm_cwd),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -799,7 +803,7 @@ def invoke_llm_phase(
                 child_env.setdefault("OPENCODE_CONFIG_CONTENT", OPENCODE_BEST_EFFORT_CONFIG)
             proc_ns = subprocess.Popen(
                 cmd,
-                cwd=str(target_repo),
+                cwd=str(llm_cwd),
                 env=child_env,
                 stdin=subprocess.PIPE if stdin_data is not None else None,
                 stdout=subprocess.PIPE,

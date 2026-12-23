@@ -267,3 +267,68 @@ rules:
       - pattern: hashlib.sha1($...ARGS)
       - pattern: MessageDigest.getInstance("MD5")
       - pattern: MessageDigest.getInstance("SHA-1")
+
+  # 11. C# / .NET sinks (R7)
+  - id: sec-audit.inventory.sink.sql-raw-cs
+    languages: [csharp]
+    severity: INFO
+    message: "sink|sql_raw|SqlCommand"
+    metadata:
+      sec-audit-inventory: sink
+      kind: sql_raw
+    pattern-either:
+      - pattern: new SqlCommand($...ARGS)
+      - pattern: $DB.FromSqlRaw($...ARGS)
+      - pattern: $DB.ExecuteSqlRaw($...ARGS)
+      - pattern: $DB.ExecuteSqlRawAsync($...ARGS)
+
+  - id: sec-audit.inventory.sink.os-exec-cs
+    languages: [csharp]
+    severity: INFO
+    message: "sink|os_exec|Process.Start"
+    metadata:
+      sec-audit-inventory: sink
+      kind: os_exec
+    pattern-either:
+      - pattern: Process.Start($...ARGS)
+      - pattern: new ProcessStartInfo($...ARGS)
+
+  - id: sec-audit.inventory.sink.deserialize-cs
+    languages: [csharp]
+    severity: INFO
+    message: "sink|deserialize|BinaryFormatter"
+    metadata:
+      sec-audit-inventory: sink
+      kind: deserialize
+    pattern-either:
+      - pattern: new BinaryFormatter()
+      - pattern: new NetDataContractSerializer()
+      - pattern: TypeNameHandling.All
+      - pattern: TypeNameHandling.Auto
+
+  - id: sec-audit.inventory.sink.file-path-cs
+    languages: [csharp]
+    severity: INFO
+    message: "sink|file_path|File"
+    metadata:
+      sec-audit-inventory: sink
+      kind: file_path
+    pattern-either:
+      - pattern: File.ReadAllText($...ARGS)
+      - pattern: File.ReadAllBytes($...ARGS)
+      - pattern: File.OpenRead($...ARGS)
+      - pattern: File.WriteAllText($...ARGS)
+      - pattern: Path.Combine($...ARGS)
+
+  - id: sec-audit.inventory.sink.http-outbound-cs
+    languages: [csharp]
+    severity: INFO
+    message: "sink|http_outbound|HttpClient"
+    metadata:
+      sec-audit-inventory: sink
+      kind: http_outbound
+    pattern-either:
+      - pattern: $CLIENT.GetAsync($...ARGS)
+      - pattern: $CLIENT.GetStringAsync($...ARGS)
+      - pattern: $CLIENT.PostAsync($...ARGS)
+      - pattern: $CLIENT.SendAsync($...ARGS)

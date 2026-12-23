@@ -317,14 +317,24 @@ class TestJ6DetectionReport(unittest.TestCase):
                 "message": "Package: unused-lib\nInstalled Version: 1.0.0\nFixed Version: 2.0.0",
                 "reachability": "not_imported",
             },
+            {
+                "category": "sca",
+                "severity": "HIGH",
+                "rule_id": "CVE-4",
+                "file": "requirements.txt",
+                "message": "Package: legacy-lib\nInstalled Version: 1.0.0\nFixed Version: 2.0.0",
+                "triage_status": "LLM_HYGIENE_ACTION",
+            },
         ]
         groups, hygiene = group_sca_dependencies(findings)
-        self.assertEqual(len(groups), 1)
-        self.assertEqual(groups[0]["package"], "axios")
-        self.assertEqual(groups[0]["cve_count"], 2)
-        self.assertEqual(groups[0]["by_severity"], {"CRITICAL": 1, "HIGH": 1})
+        # R10: not_imported stays in upgrade groups as an indication; only LLM_HYGIENE_ACTION moves to hygiene
+        self.assertEqual(len(groups), 2)
+        by_pkg = {g["package"]: g for g in groups}
+        self.assertEqual(by_pkg["axios"]["cve_count"], 2)
+        self.assertEqual(by_pkg["axios"]["by_severity"], {"CRITICAL": 1, "HIGH": 1})
+        self.assertEqual(by_pkg["unused-lib"]["reachability"], "not_imported")
         self.assertEqual(len(hygiene), 1)
-        self.assertEqual(hygiene[0]["rule_id"], "CVE-3")
+        self.assertEqual(hygiene[0]["rule_id"], "CVE-4")
 
 
 if __name__ == "__main__":

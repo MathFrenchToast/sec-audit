@@ -46,6 +46,8 @@ CWE_PRIORITY_RANK: dict[str, int] = {
 
 RULE_ID_RE = re.compile(r"(?m)^\s*-\s+id:\s*['\"]?([^\s'\"#]+)['\"]?")
 CONFIDENCE_RE = re.compile(r"(?m)^\s*confidence:\s*['\"]?([A-Za-z]+)['\"]?")
+SEVERITY_RE = re.compile(r"(?m)^\s*severity:\s*['\"]?([A-Za-z]+)['\"]?")
+MODE_RE = re.compile(r"(?m)^\s*mode:\s*['\"]?([A-Za-z]+)['\"]?")
 CWE_RE = re.compile(r"CWE-\d+", re.IGNORECASE)
 LANG_BLOCK_RE = re.compile(r"(?ms)^\s*languages:\s*(?:\[([^\]]+)\]|((?:\n\s*-\s*[^\n]+)+))")
 
@@ -103,10 +105,17 @@ def build_rules_index(
 
                 cm = CONFIDENCE_RE.search(chunk)
                 conf = cm.group(1).upper() if cm else "UNKNOWN"
+                sm = SEVERITY_RE.search(chunk)
+                rule_sev = sm.group(1).upper() if sm else "UNKNOWN"
+                mm = MODE_RE.search(chunk)
+                rule_mode = mm.group(1).lower() if mm else "search"
                 cwes = sorted({c.upper() for c in CWE_RE.findall(chunk)})
                 langs = _extract_languages_from_rule_chunk(chunk)
 
                 if is_custom:
+                    profile = "detect"
+                elif rule_mode == "taint" and rule_sev == "ERROR":
+                    # R1: flow-verified taint ERROR rules stay in detect even under /audit/ (e.g. eval(req.body))
                     profile = "detect"
                 elif (not is_audit) and conf in ("HIGH", "MEDIUM"):
                     profile = "detect"
@@ -117,6 +126,8 @@ def build_rules_index(
                     "id": rid,
                     "profile": profile,
                     "confidence": conf,
+                    "severity": rule_sev,
+                    "mode": rule_mode,
                     "is_audit": is_audit,
                     "cwe": cwes,
                     "languages": langs,
@@ -308,11 +319,37 @@ def build_candidates_report(
     kept = raw_candidates[:cap]
     trimmed = raw_candidates[cap:]
 
+    trimmed_entries = [
+        {
+            "candidate_id": c["candidate_id"],
+            "rule_id": c["rule_id"],
+            "file": c["file"],
+            "line": c["line"],
+            "cwe": list(c.get("cwe") or []),
+            "message": str(c.get("message") or ""),
+            "reason": "cap_exceeded",
+        }
+        for c in trimmed
+    ]
+    unverified_initial = [
+        {
+            "candidate_id": c["candidate_id"],
+            "rule_id": c["rule_id"],
+            "file": c["file"],
+            "line": c["line"],
+            "cwe": list(c.get("cwe") or []),
+            "message": str(c.get("message") or ""),
+            "reason": "no_llm",
+        }
+        for c in kept
+    ] + list(trimmed_entries)
+
     candidates_doc = {
         "schema_version": "1.0",
         "max_candidates": cap,
         "total_generated": total_generated,
         "trimmed_count": len(trimmed),
+        "trimmed_candidates": trimmed_entries,
         "candidates": kept,
     }
     coverage_meta = {
@@ -320,6 +357,10 @@ def build_candidates_report(
         "total_generated": total_generated,
         "trimmed_count": len(trimmed),
         "trimmed_ids": [c["candidate_id"] for c in trimmed],
+        "dropped_count": len(trimmed),
+        "dropped": trimmed_entries,
+        "unverified_count": len(unverified_initial),
+        "unverified": unverified_initial,
         "verified": 0,
         "confirmed": 0,
         "refuted": 0,
@@ -367,6 +408,7 @@ def build_initial_coverage(
         "llm": {
             "batches": 0,
             "failed_batches": 0,
+            "batch_failures": [],
             "duration_s": 0.0,
             "cost_usd": None,
         },
