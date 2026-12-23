@@ -585,13 +585,28 @@ def build_compact_report(
         except OSError:
             pass
 
-    # Deduplicate on (scanner, rule_id, file, line)
+    # Deduplicate on (scanner, rule_id, file, line) AND collapse duplicate GHA unpinned-action rules on same (file, line)
     seen: set[tuple[str, str, str, int | None]] = set()
+    seen_gha_pin: set[tuple[str, int | None]] = set()
+    # Sort so custom sec-audit.cicd.gha-unpinned-action wins over overlapping community rule on same location
+    all_findings_ordered = sorted(
+        all_findings,
+        key=lambda it: (0 if "sec-audit.cicd.gha-unpinned-action" in str(it.get("rule_id") or "") else 1),
+    )
     deduped_all: list[dict[str, Any]] = []
-    for item in all_findings:
-        key = (item["scanner"], item["rule_id"], item["file"], item["line"])
+    for item in all_findings_ordered:
+        rid = str(item.get("rule_id") or "")
+        key = (item["scanner"], rid, item["file"], item["line"])
         if key in seen:
             continue
+        if (
+            "sec-audit.cicd.gha-unpinned-action" in rid
+            or "third-party-action-not-pinned-to-commit-sha" in rid
+        ):
+            pin_key = (item["file"], item["line"])
+            if pin_key in seen_gha_pin:
+                continue
+            seen_gha_pin.add(pin_key)
         seen.add(key)
         deduped_all.append(item)
 

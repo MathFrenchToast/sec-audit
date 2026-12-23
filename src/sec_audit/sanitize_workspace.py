@@ -1,9 +1,17 @@
 """Sanitized temporary workspace builder for LLM phases (R6, pure Python stdlib).
 
 Prevents the LLM from reading `.git/` history (`git show HEAD:.env`, `git log -p`),
-secret files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, etc.), or raw Gitleaks
-secret values while preserving 1:1 line numbering so proof traces validate cleanly
+secret files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, etc.), or raw secret
+values while preserving 1:1 line numbering so proof traces validate cleanly
 against the real repository.
+
+Security guarantees:
+- Never uses hardlinks (`os.link`): every file in the sanitized copy is an
+  independent read-only (`0o444`) copy, so writes inside the temporary workspace
+  can never mutate the real repository.
+- Redacts ALL text files line-by-line via `redact_snippet()` (in addition to
+  explicitly masking lines reported by Gitleaks / findings-compact.json), so
+  hardcoded secrets missed by Gitleaks are never exposed in plaintext.
 """
 
 from __future__ import annotations
@@ -12,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 from collections import defaultdict
 from contextlib import contextmanager
@@ -26,6 +35,8 @@ SENSITIVE_FILENAME_RE = re.compile(
     r"credentials\.json|service[-_]?account[^/]*\.json|[^/]+\.(?:pem|key|p12|pfx|jks|keystore|tfstate(?:\.[^/]+)?))$"
 )
 
+MAX_TEXT_REDACT_BYTES = 2 * 1024 * 1024  # 2 MiB
+
 
 def is_sensitive_secret_path(rel_path: str) -> bool:
     """Return True if rel_path is a known secret/credential file that must never be copied to LLM workspace."""
@@ -36,6 +47,19 @@ def is_sensitive_secret_path(rel_path: str) -> bool:
     if ".git" in parts:
         return True
     return bool(SENSITIVE_FILENAME_RE.search(norm))
+
+
+def _is_binary_file(path: Path) -> bool:
+    """Heuristic binary check: size > 2 MiB or NUL byte in first 8 KiB."""
+    try:
+        st = path.stat()
+        if st.st_size > MAX_TEXT_REDACT_BYTES:
+            return True
+        with path.open("rb") as fh:
+            chunk = fh.read(8192)
+        return b"\x00" in chunk
+    except OSError:
+        return True
 
 
 def _collect_secret_lines(out_dir: Path | None, src_dir: Path) -> dict[str, set[int]]:
@@ -59,7 +83,7 @@ def _collect_secret_lines(out_dir: Path | None, src_dir: Path) -> dict[str, set[
                             if isinstance(line, int) and line >= 1:
                                 secret_lines[rel].add(line)
                             else:
-                                secret_lines[rel].add(0)  # Mark file for full redact_snippet pass
+                                secret_lines[rel].add(0)
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -83,7 +107,7 @@ def _collect_secret_lines(out_dir: Path | None, src_dir: Path) -> dict[str, set[
 
 
 def _write_redacted_copy(src_file: Path, dst_file: Path, flagged_lines: set[int]) -> None:
-    """Write a line-number-preserving redacted copy of src_file to dst_file."""
+    """Write a line-number-preserving redacted independent copy of src_file to dst_file."""
     raw = src_file.read_text(encoding="utf-8", errors="replace")
     lines = raw.splitlines(keepends=True)
     out_lines: list[str] = []
@@ -97,6 +121,13 @@ def _write_redacted_copy(src_file: Path, dst_file: Path, flagged_lines: set[int]
     dst_file.write_text("".join(out_lines), encoding="utf-8")
 
 
+def _make_readonly(path: Path) -> None:
+    try:
+        os.chmod(path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    except OSError:
+        pass
+
+
 def build_sanitized_workspace(
     target_repo: Path,
     dest_dir: Path,
@@ -104,10 +135,13 @@ def build_sanitized_workspace(
     *,
     respect_gitignore: bool = True,
 ) -> Path:
-    """Populate dest_dir with a sanitized copy of target_repo (no .git, no secret files, secrets redacted).
+    """Populate dest_dir with an independent, read-only, secret-redacted copy of target_repo (R6).
 
-    Uses hardlinks (`os.link`) for clean non-secret files for near-zero I/O overhead,
-    falling back to `shutil.copy2` across filesystems. Preserves exact line numbers.
+    - Never creates hardlinks (`os.link`) to the real repository.
+    - Excludes `.git/` and sensitive secret filenames (`.env*`, `*.pem`, `*.key`, etc.).
+    - Redacts all text files line-by-line via `redact_snippet()` in addition to Gitleaks lines,
+      preserving exact 1:1 line numbering.
+    - Sets copied files read-only (`0o444`).
     """
     src_root = target_repo.resolve()
     dst_root = dest_dir.resolve()
@@ -125,16 +159,26 @@ def build_sanitized_workspace(
         dst_file = dst_root / rel
         dst_file.parent.mkdir(parents=True, exist_ok=True)
 
-        flagged = secret_lines_map.get(rel)
-        if flagged:
+        flagged = secret_lines_map.get(rel) or set()
+        if flagged or not _is_binary_file(src_file):
             _write_redacted_copy(src_file, dst_file, flagged)
         else:
-            try:
-                os.link(src_file, dst_file)
-            except OSError:
-                shutil.copy2(src_file, dst_file)
+            shutil.copy2(src_file, dst_file)
+        _make_readonly(dst_file)
 
     return dst_root
+
+
+def _force_writable_rmtree(path: Path) -> None:
+    """Ensure read-only files in temporary workspace can always be removed cleanly."""
+    for root, _dirs, files in os.walk(path):
+        for fname in files:
+            fp = Path(root) / fname
+            try:
+                os.chmod(fp, stat.S_IWUSR | stat.S_IRUSR)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
 
 
 @contextmanager
@@ -145,10 +189,13 @@ def sanitized_llm_workspace(
     respect_gitignore: bool = True,
 ) -> Iterator[Path]:
     """Context manager yielding a temporary sanitized workspace copy for LLM inspection (R6)."""
-    with tempfile.TemporaryDirectory(prefix="sec-audit-sanitized-") as tmp_dir:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="sec-audit-sanitized-"))
+    try:
         yield build_sanitized_workspace(
             target_repo=target_repo,
-            dest_dir=Path(tmp_dir) / (target_repo.name or "repo"),
+            dest_dir=tmp_dir,
             out_dir=out_dir,
             respect_gitignore=respect_gitignore,
         )
+    finally:
+        _force_writable_rmtree(tmp_dir)

@@ -440,6 +440,39 @@ def _has_route_level_auth(
     return False
 
 
+def _join_route_paths(prefix: str, sub: str, *, force_prepend: bool = False) -> str:
+    """Join a controller/group prefix with a sub-route cleanly.
+
+    For MVC `[Route]`, a leading `/` or `~/` on the action overrides the controller prefix.
+    For Minimal API `MapGroup`, `force_prepend=True` always prepends the group prefix.
+    """
+    p = (prefix or "").strip()
+    s = (sub or "").strip()
+    if not force_prepend:
+        if s.startswith("~/"):
+            return s[1:]
+        if s.startswith("/"):
+            return s
+    p_clean = p.strip("/")
+    s_clean = s.strip("/")
+    if p_clean and s_clean:
+        return f"/{p_clean}/{s_clean}"
+    if p_clean:
+        return f"/{p_clean}"
+    if s_clean:
+        return f"/{s_clean}"
+    return "/"
+
+
+def _resolve_aspnet_controller_prefix(raw_prefix: str, class_name: str) -> str:
+    """Replace ASP.NET `[controller]` token with lowercase controller stem."""
+    pref = _strip_quotes(raw_prefix)
+    stem = class_name.strip()
+    if stem.lower().endswith("controller") and len(stem) > len("controller"):
+        stem = stem[: -len("controller")]
+    return re.sub(r"(?i)\[controller\]", stem.lower(), pref)
+
+
 def build_surface_from_opengrep_json(
     opengrep_data: dict[str, Any] | None,
     src_dir: Path | None,
@@ -448,9 +481,13 @@ def build_surface_from_opengrep_json(
     """Transform Opengrep `--json` inventory results + repo stack info into `surface.json`."""
     results = (opengrep_data or {}).get("results") or []
 
-    # First pass: collect global auth, path-scoped auth middlewares, auth decorators, and explicit allow_anonymous
+    # First pass: collect global auth, path-scoped auth middlewares, auth decorators,
+    # class-level auth spans, controller [Route] prefixes, MapGroup definitions, and explicit allow_anonymous
     has_global_auth = False
     auth_decorators_by_file: dict[str, list[tuple[int, str, str]]] = {}
+    class_auth_ranges_by_file: dict[str, list[tuple[int, int]]] = {}
+    controller_routes_by_file: dict[str, list[tuple[int, int, str]]] = {}
+    route_groups_by_file: dict[str, dict[str, dict[str, Any]]] = {}
     allow_anonymous_by_file: dict[str, set[str]] = {}
     scoped_auth_prefixes: list[tuple[str, str]] = []
 
@@ -467,6 +504,7 @@ def build_surface_from_opengrep_json(
 
         rel_file = _clean_path(str(r.get("path") or ""), src_dir=src_dir)
         start_line = int((r.get("start") or {}).get("line") or 0)
+        end_line = int((r.get("end") or {}).get("line") or start_line)
         metavars = {
             k: str((v or {}).get("abstract_content") or "")
             for k, v in (extra.get("metavars") or {}).items()
@@ -476,10 +514,31 @@ def build_surface_from_opengrep_json(
 
         if inv_type == "global_auth":
             has_global_auth = True
+        elif inv_type == "controller_route":
+            cls_name = (metavars.get("$CLASS") or "").strip()
+            pref = _resolve_aspnet_controller_prefix(metavars.get("$PREFIX", ""), cls_name)
+            if pref:
+                controller_routes_by_file.setdefault(rel_file, []).append((start_line, end_line, pref))
+        elif inv_type == "route_group":
+            grp_var = (metavars.get("$GRP") or "").strip()
+            if grp_var:
+                entry = route_groups_by_file.setdefault(rel_file, {}).setdefault(
+                    grp_var, {"prefix": "", "auth": None}
+                )
+                raw_pref = metavars.get("$PREFIX", "")
+                if raw_pref:
+                    entry["prefix"] = _strip_quotes(raw_pref)
+                if ".RequireAuthorization(" in lines_text:
+                    entry["auth"] = "present"
+                elif ".AllowAnonymous(" in lines_text:
+                    entry["auth"] = "absent"
         elif inv_type == "auth_decorator":
             dec_name = metavars.get("$DEC") or metavars.get("$ANN") or metavars.get("$...GUARD") or "auth"
             dec_handler = (metavars.get("$HANDLER") or "").strip()
-            auth_decorators_by_file.setdefault(rel_file, []).append((start_line, dec_name, dec_handler))
+            if str(meta.get("scope") or "").lower() == "class":
+                class_auth_ranges_by_file.setdefault(rel_file, []).append((start_line, end_line))
+            else:
+                auth_decorators_by_file.setdefault(rel_file, []).append((start_line, dec_name, dec_handler))
         elif inv_type == "allow_anonymous":
             anon_handler = (metavars.get("$HANDLER") or "").strip()
             if anon_handler:
@@ -535,9 +594,40 @@ def build_surface_from_opengrep_json(
             method = "ALL"
 
         raw_path = mv.get("$PATH", "")
-        paths = _expand_route_paths(raw_path) if raw_path else [f"/{(mv.get('$HANDLER') or '').strip()}"]
         handler = (mv.get("$HANDLER") or "").strip()[:100]
         middlewares = _parse_middleware_tokens(mv.get("$...MW", ""))
+
+        # Resolve enclosing ASP.NET controller [Route(...)] or MapGroup prefix
+        enclosing_prefix = ""
+        is_route_group = False
+        group_auth_state: str | None = None
+        if fw == "aspnet":
+            app_var = (mv.get("$APP") or "").strip()
+            grp_info = route_groups_by_file.get(rel_file, {}).get(app_var) if app_var else None
+            if grp_info:
+                enclosing_prefix = str(grp_info.get("prefix") or "")
+                is_route_group = True
+                group_auth_state = grp_info.get("auth")
+            else:
+                for c_start, c_end, c_pref in controller_routes_by_file.get(rel_file, []):
+                    if c_start <= line <= c_end:
+                        enclosing_prefix = c_pref
+                        break
+
+        if raw_path:
+            raw_paths = _expand_route_paths(raw_path)
+            paths = [
+                _join_route_paths(enclosing_prefix, p, force_prepend=is_route_group) if enclosing_prefix else p
+                for p in raw_paths
+            ]
+        elif enclosing_prefix:
+            paths = [_join_route_paths(enclosing_prefix, "", force_prepend=is_route_group)]
+        else:
+            paths = [f"/{handler}"]
+
+        in_class_auth = any(
+            c_start <= line <= c_end for c_start, c_end in class_auth_ranges_by_file.get(rel_file, [])
+        )
 
         for route_path in paths:
             if not route_path:
@@ -550,16 +640,21 @@ def build_surface_from_opengrep_json(
             explicit_anon = (
                 (handler and handler in allow_anonymous_by_file.get(rel_file, set()))
                 or ".AllowAnonymous(" in item["lines"]
+                or (group_auth_state == "absent" and ".RequireAuthorization(" not in item["lines"])
             )
-            route_auth = (not explicit_anon) and _has_route_level_auth(
-                middlewares=middlewares,
-                handler=handler,
-                file_path=rel_file,
-                line=line,
-                route_path=route_path,
-                auth_decorators_by_file=auth_decorators_by_file,
-                scoped_auth_prefixes=scoped_auth_prefixes,
-                extra_lines=item["lines"],
+            route_auth = (not explicit_anon) and (
+                in_class_auth
+                or group_auth_state == "present"
+                or _has_route_level_auth(
+                    middlewares=middlewares,
+                    handler=handler,
+                    file_path=rel_file,
+                    line=line,
+                    route_path=route_path,
+                    auth_decorators_by_file=auth_decorators_by_file,
+                    scoped_auth_prefixes=scoped_auth_prefixes,
+                    extra_lines=item["lines"],
+                )
             )
             if explicit_anon:
                 auth_state = "absent"

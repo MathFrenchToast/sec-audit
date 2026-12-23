@@ -55,6 +55,7 @@ TRIAGE_LABELS = {
 
 PINNING_HYGIENE_RULE_TOKENS = (
     "sec-audit.cicd.gha-unpinned-action",
+    "third-party-action-not-pinned-to-commit-sha",
     "sec-audit.cicd.azdo-unpinned-task",
     "sec-audit.supply-chain.dockerfile-unpinned-base-image",
 )

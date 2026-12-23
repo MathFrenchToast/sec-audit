@@ -41,13 +41,13 @@
       "name": "synthetic-app",
       "local_path": "synthetic_app",
       "commit": "local-synthetic-v1",
-      "type": "uncontaminated-synthetic",
+      "type": "smoke-test-agent-authored",
       "languages": ["javascript", "yaml"],
       "license": "MIT",
       "approx_size_kb": 12,
       "ground_truth": "ground_truth/synthetic-app.json",
       "enabled_default": true,
-      "notes": "Cible inédite sans contamination LLM (R2 + R11) : IDOR, BFLA, SQLi, SSRF, injection CI/CD GHA + 2 endpoints sains."
+      "notes": "Smoke-test synthétique (5 failles, écrit par l'agent) : utile pour tests rapides bout en bout (IDOR, BFLA, SQLi, SSRF, CI/CD GHA + 2 endpoints sains), ne remplace pas une cible externe non contaminée choisie par le mainteneur."
     },
     {
       "name": "owasp-benchmark-java",

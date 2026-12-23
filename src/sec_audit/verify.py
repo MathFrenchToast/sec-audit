@@ -173,6 +173,78 @@ def _validate_single_file_line(
     return True, rel_str, ""
 
 
+NON_CODE_MITIGATION_EXTS = frozenset(
+    {
+        ".md",
+        ".markdown",
+        ".txt",
+        ".rst",
+        ".adoc",
+        ".pdf",
+        ".lock",
+        ".svg",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".ico",
+        ".map",
+        ".csv",
+        ".tsv",
+    }
+)
+
+NON_CODE_MITIGATION_NAMES = frozenset(
+    {
+        "readme",
+        "license",
+        "copying",
+        "changelog",
+        "contributing",
+        "authors",
+        "notice",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "poetry.lock",
+        "cargo.lock",
+        "go.sum",
+    }
+)
+
+PURE_COMMENT_LINE_RE = re.compile(r"^\s*(?://|#|/\*|\*|\*/|--|<!--|-->)")
+CODE_TOKEN_RE = re.compile(r"[(\[\]{}=:;.@<>!|&+-]|\b(?:if|return|const|let|var|def|class|public|private|protected|using|import|require|await|async|try|catch|throw|new)\b")
+
+
+def _validate_mitigation_evidence(rel_file: str, line_no: int, src_root: Path) -> tuple[bool, str]:
+    """Ensure a REFUTED `mitigation` step points to a real executable/config code line, not docs/comments/tests (R5)."""
+    p = Path(rel_file)
+    name_low = p.name.lower()
+    stem_low = p.stem.lower()
+    if name_low in NON_CODE_MITIGATION_NAMES or stem_low in NON_CODE_MITIGATION_NAMES:
+        return False, f"fichier de documentation/lockfile interdit comme mitigation ({rel_file!r})"
+    if p.suffix.lower() in NON_CODE_MITIGATION_EXTS:
+        return False, f"extension non-code interdite comme mitigation ({rel_file!r})"
+    if is_test_path(rel_file):
+        return False, f"fichier de test interdit comme mitigation ({rel_file!r})"
+
+    try:
+        lines = (src_root / rel_file).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False, f"impossible de lire le fichier de mitigation ({rel_file!r})"
+    if line_no < 1 or line_no > len(lines):
+        return False, f"ligne {line_no} hors bornes dans {rel_file!r}"
+
+    target_line = lines[line_no - 1].strip()
+    if not target_line:
+        return False, f"ligne de mitigation vide ({rel_file}:{line_no})"
+    if PURE_COMMENT_LINE_RE.match(target_line):
+        return False, f"ligne de mitigation est un simple commentaire ({rel_file}:{line_no})"
+    if not CODE_TOKEN_RE.search(target_line):
+        return False, f"ligne de mitigation sans instruction de code/configuration ({rel_file}:{line_no})"
+    return True, ""
+
+
 def _match_entry_in_surface(
     entry_file: str,
     entry_line: int,
@@ -263,9 +335,15 @@ def validate_trace(
                 "line": int(step["line"]),
                 "note": str(step.get("note") or "").strip(),
             }
-            mit_validated.append(clean_step)
             if role == "mitigation":
+                mit_ok, mit_err = _validate_mitigation_evidence(rel_file, int(step["line"]), src_root)
+                if not mit_ok:
+                    out["verdict"] = "UNCERTAIN"
+                    out["downgrade_reason"] = f"mitigation rejetée : {mit_err}"
+                    out["contextual_severity"] = compute_contextual_severity(out["base_severity"])
+                    return out
                 has_mitigation = True
+            mit_validated.append(clean_step)
         if not has_mitigation:
             out["verdict"] = "UNCERTAIN"
             out["downgrade_reason"] = "REFUTED sans étape 'mitigation' citant le contrôle protecteur"

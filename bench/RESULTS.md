@@ -155,3 +155,57 @@ _Vague 2 (R5+R6+R4+R7 .NET+R11) — Phase 1 multi-cibles_
 - **`crapi`** : `rules.custom.sec-audit.cicd.gha-unpinned-action`=54, `rules.community.yaml.github-actions.security.third-party-action-not-pinned-to-commit-sha`=43, `rules.community.generic.nginx.security.request-host-used`=36, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=13, `rules.custom.sec-audit.python.tls-verify-disabled`=10, `rules.community.yaml.kubernetes.security.allow-privilege-escalation-no-securitycontext`=10, `rules.community.dockerfile.security.missing-user`=6, `rules.custom.sec-audit.framework.python-debug-enabled`=2, `rules.custom.sec-audit.js.log-sensitive-variable`=2, `rules.community.python.django.security.injection.tainted-sql-string`=1
 - **`nodegoat`** : `rules.custom.sec-audit.cicd.gha-unpinned-action`=6, `rules.community.html.security.plaintext-http-link`=5, `rules.community.javascript.lang.security.audit.code-string-concat`=3, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=2
 - **`synthetic-app`** : `rules.community.yaml.github-actions.security.run-shell-injection`=1, `rules.custom.sec-audit.cicd.gha-script-injection`=1, `rules.community.javascript.express.security.injection.tainted-sql-string`=1
+
+---
+
+## Run 2026-12-23 11:34 UTC — commit `e1ceed7` (`full`)
+
+_Vague 2 live (agy, repeat=2) — cible non contaminée synthetic-app_
+
+| Cible | Rappel strict (`@CONFIRMED`, ±3) | Rappel souple | Précision (GT / Adjudiquée) | Jaccard | Findings affichés | Durée | Coût LLM | Détail strict par classe |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `synthetic-app` | **5/5** (100.0%) | 5/5 (100.0%) | 71.4% (10/14) | 0.8571 | 14 | 391.6s | 37 743 tok | `cicd_injection` 1/1, `idor` 1/1, `missing_authz` 1/1, `sqli` 1/1, `ssrf` 1/1 |
+| **TOTAL** | **5/5** (100.0%) | 5/5 (100.0%) | **71.4%** (10/14) | — | 14 | 391.6s | — | — |
+
+### Failles manquées (baseline)
+
+- **`synthetic-app`** : aucune faille manquée.
+
+### Comptes par règle (top 10 code/CI/CD — R11)
+
+- **`synthetic-app`** : `sink.sql_raw`=2, `logic.missing_authz`=2, `logic.other`=2, `rules.community.yaml.github-actions.security.run-shell-injection`=1, `rules.custom.sec-audit.cicd.gha-script-injection`=1, `rules.community.javascript.express.security.injection.tainted-sql-string`=1, `sink.http_outbound`=1, `rules.community.javascript.express.security.audit.express-check-csurf-middleware-usage`=1, `logic.idor`=1, `logic.sqli`=1
+
+---
+
+## Run 2026-12-23 11:36 UTC — commit `e1ceed7` (`phase1-only`)
+
+_Post-validation fixes (R6 no-hardlink+redaction, R5 strict mitigation, R7 .NET idiomatique, R2 plafond+pré-adj, R11 dédup GHA+PI) — Phase 1_
+
+| Cible | Rappel strict (`@CONFIRMED`, ±3) | Rappel souple | Rappel si tout vérifié | Précision (GT / Adjudiquée) | Jaccard | Findings affichés | Durée | Coût LLM | Détail strict par classe |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `juice-shop` | **2/12** (16.7%) | 2/12 (16.7%) | 8/12 (66.7%) | 13.8% (4/29) | — | 246 | 42.9s | 0 (Phase 1) | `code_injection` 0/2, `idor` 0/2, `nosqli` 0/1, `open_redirect` 0/1, `path_traversal` 0/2, `sqli` 2/2, `ssrf` 0/1, `xxe` 0/1 |
+| `crapi` | **0/8** (0.0%) | 0/8 (0.0%) | 1/8 (12.5%) | 0.0% (0/137) | — | 491 | 15.1s | 0 (Phase 1) | `command_injection` 0/2, `idor` 0/4, `nosqli` 0/1, `ssrf` 0/1 |
+| `nodegoat` | **1/6** (16.7%) | 1/6 (16.7%) | 2/6 (33.3%) | 18.8% (3/16) / **100.0%** (3/3, pré-adj. agent) | — | 104 | 8.5s | 0 (Phase 1) | `code_injection` 1/1, `idor` 0/1, `missing_authz` 0/1, `nosqli` 0/1, `ssrf` 0/1, `xss` 0/1 |
+| `synthetic-app` | **2/5** (40.0%) | 2/5 (40.0%) | 3/5 (60.0%) | 66.7% (2/3) | — | 3 | 7.1s | 0 (Phase 1) | `cicd_injection` 1/1, `idor` 0/1, `missing_authz` 0/1, `sqli` 1/1, `ssrf` 0/1 |
+| **TOTAL** | **5/31** (16.1%) | 5/31 (16.1%) | 14/31 (45.2%) | **4.9%** (9/185) | — | 844 | 73.6s | — | — |
+
+### Failles manquées (baseline)
+
+- **`juice-shop`** (10 manquées) : `js-03` (idor, `routes/basket.ts`), `js-04` (idor, `routes/order.ts`), `js-05` (open_redirect, `routes/redirect.ts`), `js-06` (path_traversal, `routes/fileServer.ts`), `js-07` (ssrf, `routes/profileImageUrlUpload.ts`), `js-08` (code_injection, `routes/userProfile.ts`), `js-09` (code_injection, `routes/b2bOrder.ts`), `js-10` (xxe, `lib/xml.ts`), `js-11` (path_traversal, `routes/fileUpload.ts`), `js-12` (nosqli, `routes/updateProductReviews.ts`)
+- **`crapi`** (8 manquées) : `cr-01` (idor, `services/identity/src/main/java/com/crapi/controller/VehicleController.java`), `cr-02` (idor, `services/workshop/crapi/shop/views.py`), `cr-03` (idor, `services/workshop/crapi/shop/views.py`), `cr-04` (ssrf, `services/workshop/crapi/merchant/views.py`), `cr-05` (idor, `services/workshop/crapi/merchant/views.py`), `cr-06` (command_injection, `services/identity/src/main/java/com/crapi/service/Impl/ProfileServiceImpl.java`), `cr-07` (command_injection, `services/identity/src/main/java/com/crapi/utils/BashCommand.java`), `cr-08` (nosqli, `services/community/api/controllers/coupon_controller.go`)
+- **`nodegoat`** (5 manquées) : `ng-02` (nosqli, `app/data/allocations-dao.js`), `ng-03` (idor, `app/routes/allocations.js`), `ng-04` (ssrf, `app/routes/research.js`), `ng-05` (missing_authz, `app/routes/benefits.js`), `ng-06` (xss, `app/routes/profile.js`)
+- **`synthetic-app`** (3 manquées) : `syn-01` (idor, `routes/invoices.js`), `syn-02` (missing_authz, `routes/admin.js`), `syn-04` (ssrf, `routes/webhook.js`)
+
+### Santé LLM & Vérification (R1 / R3 / R5)
+
+- **`juice-shop`** : candidats=238 (vérifiés=0, non vérifiés=238, CONFIRMED=0, UNCERTAIN=0, REFUTED=0) | lots LLM en échec=0/0 (0.0%)
+- **`crapi`** : candidats=119 (vérifiés=0, non vérifiés=119, CONFIRMED=0, UNCERTAIN=0, REFUTED=0) | lots LLM en échec=0/0 (0.0%)
+- **`nodegoat`** : candidats=54 (vérifiés=0, non vérifiés=54, CONFIRMED=0, UNCERTAIN=0, REFUTED=0) | lots LLM en échec=0/0 (0.0%)
+- **`synthetic-app`** : candidats=6 (vérifiés=0, non vérifiés=6, CONFIRMED=0, UNCERTAIN=0, REFUTED=0) | lots LLM en échec=0/0 (0.0%)
+
+### Comptes par règle (top 10 code/CI/CD — R11)
+
+- **`juice-shop`** : `rules.custom.sec-audit.cicd.gha-unpinned-action`=7, `rules.community.javascript.express.security.injection.tainted-sql-string`=6, `rules.community.terraform.aws.security.aws-subnet-has-public-ip-address`=5, `rules.community.terraform.aws.security.insecure-load-balancer-tls-version`=5, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=3, `rules.community.javascript.sequelize.security.audit.express-sequelize-injection`=2, `rules.custom.sec-audit.supply-chain.npm-lifecycle-scripts`=1
+- **`crapi`** : `rules.custom.sec-audit.cicd.gha-unpinned-action`=54, `rules.community.generic.nginx.security.request-host-used`=36, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=13, `rules.custom.sec-audit.python.tls-verify-disabled`=10, `rules.community.yaml.kubernetes.security.allow-privilege-escalation-no-securitycontext`=10, `rules.community.dockerfile.security.missing-user`=6, `rules.custom.sec-audit.framework.python-debug-enabled`=2, `rules.custom.sec-audit.js.log-sensitive-variable`=2, `rules.community.python.django.security.injection.tainted-sql-string`=1, `rules.community.python.jwt.security.unverified-jwt-decode`=1
+- **`nodegoat`** : `rules.custom.sec-audit.cicd.gha-unpinned-action`=6, `rules.community.html.security.plaintext-http-link`=5, `rules.community.javascript.lang.security.audit.code-string-concat`=3, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=2
+- **`synthetic-app`** : `rules.community.yaml.github-actions.security.run-shell-injection`=1, `rules.custom.sec-audit.cicd.gha-script-injection`=1, `rules.community.javascript.express.security.injection.tainted-sql-string`=1

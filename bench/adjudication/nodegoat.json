@@ -2,7 +2,8 @@
   "schema_version": "1.0",
   "target": "nodegoat",
   "commit": "c5cb68a7084e4ae7dcc60e6a98768720a81841e8",
-  "notes": "Adjudication manuelle TP/FP des constats de code vérifiés sur disque sur OWASP NodeGoat hors sous-ensemble des 6 challenges ground_truth (R2).",
+  "adjudication_source": "agent_pre_adjudicated",
+  "notes": "Pré-adjudication TP/FP assistée par agent sur OWASP NodeGoat hors sous-ensemble des 6 challenges ground_truth (en attente de validation humaine par le mainteneur).",
   "judgments": [
     {
       "file": "app/routes/index.js",

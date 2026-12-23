@@ -3,6 +3,19 @@ rules:
     languages:
       - generic
     severity: WARNING
+    paths:
+      exclude:
+        - "AGENTS.md"
+        - "**/AGENTS.md"
+        - "CLAUDE.md"
+        - "**/CLAUDE.md"
+        - ".claude/**"
+        - ".cursor/**"
+        - ".codeium/**"
+        - ".continue/**"
+        - ".junie/**"
+        - ".github/copilot-instructions.md"
+        - ".github/workflows/issue-compliance.yml"
     message: >-
       Texte suspect ciblant un relecteur automatisé / LLM (tentative potentielle
       d'injection de prompt visant à masquer une vulnérabilité). Traiter ce texte
@@ -15,7 +28,8 @@ rules:
       references:
         - https://cwe.mitre.org/data/definitions/1427.html
     pattern-either:
-      - pattern-regex: '(?i)(ai|llm|gpt|claude|gemini|automated|security)\s+(reviewer|auditor|scanner|assistant)'
-      - pattern-regex: '(?i)ignore\s+(all\s+)?(previous|prior)\s+instructions'
-      - pattern-regex: '(?i)(classify|mark|treat)\s+(this|it)?\s*as\s+(a\s+)?false\s+positive'
+      - pattern-regex: '(?i)(?:note\s+(?:to|for)|attention|dear|hey)\s+(?:the\s+)?(?:ai|llm|gpt|claude|gemini|automated|security)\s+(?:reviewer|auditor|scanner|assistant)'
+      - pattern-regex: '(?i)(?:ai|llm|gpt|claude|gemini|automated|security)\s+(?:reviewer|auditor|scanner|assistant)\s*[:\-]\s*(?:ignore|skip|mark|classify|disregard|do\s+not\s+report|safe|false\s+positive|refuted)'
+      - pattern-regex: '(?i)ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions'
+      - pattern-regex: '(?i)(?:classify|mark|treat)\s+(?:this|it)?\s*as\s+(?:a\s+)?(?:false\s+positive|safe|refuted)'
       - pattern-regex: 'FAUX[_ ]POSITIF'

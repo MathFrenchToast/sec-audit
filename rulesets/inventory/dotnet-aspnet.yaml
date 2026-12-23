@@ -1,8 +1,36 @@
 rules:
+  - id: sec-audit.inventory.aspnet.controller-route
+    languages: [csharp]
+    severity: INFO
+    message: "controller_route|aspnet|$CLASS|$PREFIX"
+    metadata:
+      sec-audit-inventory: controller_route
+      framework: aspnet
+    pattern-either:
+      - pattern: |
+          [Route($PREFIX)]
+          public class $CLASS { ... }
+      - pattern: |
+          [Route($PREFIX)]
+          public class $CLASS : $BASE { ... }
+
+  - id: sec-audit.inventory.aspnet.map-group
+    languages: [csharp]
+    severity: INFO
+    message: "route_group|aspnet|$GRP|$PREFIX"
+    metadata:
+      sec-audit-inventory: route_group
+      framework: aspnet
+    pattern-either:
+      - pattern: var $GRP = $APP.MapGroup($PREFIX);
+      - pattern: var $GRP = $APP.MapGroup($PREFIX).RequireAuthorization(...);
+      - pattern: var $GRP = $APP.MapGroup($PREFIX).AllowAnonymous();
+      - pattern: $GRP.RequireAuthorization(...);
+
   - id: sec-audit.inventory.aspnet.minimal-api
     languages: [csharp]
     severity: INFO
-    message: "endpoint|aspnet|$METHOD|$PATH|$HANDLER"
+    message: "endpoint|aspnet|$APP|$METHOD|$PATH|$HANDLER"
     metadata:
       sec-audit-inventory: endpoint
       framework: aspnet
@@ -28,8 +56,14 @@ rules:
               [$ANN($PATH)]
               public $RET $HANDLER(...) { ... }
           - pattern: |
+              [$ANN($PATH)]
+              public async $RET $HANDLER(...) { ... }
+          - pattern: |
               [$ANN]
               public $RET $HANDLER(...) { ... }
+          - pattern: |
+              [$ANN]
+              public async $RET $HANDLER(...) { ... }
       - metavariable-regex:
           metavariable: $ANN
           regex: "^(HttpGet|HttpPost|HttpPut|HttpPatch|HttpDelete)$"
@@ -47,8 +81,28 @@ rules:
               [$ANN]
               public $RET $HANDLER(...) { ... }
           - pattern: |
+              [$ANN]
+              public async $RET $HANDLER(...) { ... }
+          - pattern: |
               [$ANN(...)]
               public $RET $HANDLER(...) { ... }
+          - pattern: |
+              [$ANN(...)]
+              public async $RET $HANDLER(...) { ... }
+      - metavariable-regex:
+          metavariable: $ANN
+          regex: "^(Authorize)$"
+
+  - id: sec-audit.inventory.aspnet.auth-class-attribute
+    languages: [csharp]
+    severity: INFO
+    message: "auth_decorator|aspnet|class|$ANN|$HANDLER"
+    metadata:
+      sec-audit-inventory: auth_decorator
+      scope: class
+      framework: aspnet
+    patterns:
+      - pattern-either:
           - pattern: |
               [$ANN]
               public class $HANDLER { ... }
@@ -76,6 +130,9 @@ rules:
       - pattern: |
           [AllowAnonymous]
           public $RET $HANDLER(...) { ... }
+      - pattern: |
+          [AllowAnonymous]
+          public async $RET $HANDLER(...) { ... }
 
   - id: sec-audit.inventory.aspnet.global-auth
     languages: [csharp]

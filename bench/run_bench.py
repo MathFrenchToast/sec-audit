@@ -128,12 +128,13 @@ def format_results_markdown(
 
     lines.extend(
         [
-            "| Cible | Rappel strict (`@CONFIRMED`, ±3) | Rappel souple | Précision (GT / Adjudiquée) | Jaccard | Findings affichés | Durée | Coût LLM | Détail strict par classe |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+            "| Cible | Rappel strict (`@CONFIRMED`, ±3) | Rappel souple | Rappel si tout vérifié | Précision (GT / Adjudiquée) | Jaccard | Findings affichés | Durée | Coût LLM | Détail strict par classe |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
         ]
     )
     tot_s_hit = 0
     tot_l_hit = 0
+    tot_pot_hit = 0
     tot_exp = 0
     tot_tp = 0
     tot_code = 0
@@ -143,9 +144,11 @@ def format_results_markdown(
     for r in rows:
         sc_s = r["score_strict"]
         sc_l = r["score"]
+        sc_pot = r.get("score_potential") or sc_l
         run = r["run"]
         tot_s_hit += sc_s["confirmed_matched"]
         tot_l_hit += sc_l["expected_matched"]
+        tot_pot_hit += sc_pot["expected_matched"]
         tot_exp += sc_l["expected_total"]
         tot_tp += sc_l["tp_code_findings"]
         tot_code += sc_l["code_findings_total"]
@@ -162,9 +165,11 @@ def format_results_markdown(
             cost_str = "0 (Phase 1)"
 
         adj_p = sc_l.get("adjudicated_precision")
+        adj_src = sc_l.get("adjudication_source") or ""
+        adj_tag = "pré-adj. agent" if "agent" in adj_src else "adj. humaine"
         prec_str = f"{sc_l['precision']*100:.1f}% ({sc_l['tp_code_findings']}/{sc_l['code_findings_total']})"
         if adj_p is not None:
-            prec_str += f" / **{adj_p*100:.1f}%** ({sc_l['adjudicated_tp']}/{sc_l['adjudicated_tp']+sc_l['adjudicated_fp']})"
+            prec_str += f" / **{adj_p*100:.1f}%** ({sc_l['adjudicated_tp']}/{sc_l['adjudicated_tp']+sc_l['adjudicated_fp']}, {adj_tag})"
 
         jacc = r.get("jaccard")
         jacc_str = f"{jacc:.4f}" if isinstance(jacc, (int, float)) else "—"
@@ -176,16 +181,19 @@ def format_results_markdown(
         lines.append(
             f"| `{sc_l['target']}` | **{sc_s['confirmed_matched']}/{sc_s['expected_total']}** ({sc_s['recall_confirmed']*100:.1f}%) "
             f"| {sc_l['expected_matched']}/{sc_l['expected_total']} ({sc_l['recall']*100:.1f}%) "
+            f"| {sc_pot['expected_matched']}/{sc_pot['expected_total']} ({sc_pot['recall']*100:.1f}%) "
             f"| {prec_str} | {jacc_str} "
             f"| {sc_l['displayed_total']} | {run['duration_s']:.1f}s | {cost_str} | {', '.join(cls_parts)} |"
         )
 
     glob_s_rec = (tot_s_hit / tot_exp * 100.0) if tot_exp else 0.0
     glob_l_rec = (tot_l_hit / tot_exp * 100.0) if tot_exp else 0.0
+    glob_pot_rec = (tot_pot_hit / tot_exp * 100.0) if tot_exp else 0.0
     glob_prec = (tot_tp / tot_code * 100.0) if tot_code else 0.0
     lines.append(
         f"| **TOTAL** | **{tot_s_hit}/{tot_exp}** ({glob_s_rec:.1f}%) "
         f"| {tot_l_hit}/{tot_exp} ({glob_l_rec:.1f}%) "
+        f"| {tot_pot_hit}/{tot_exp} ({glob_pot_rec:.1f}%) "
         f"| **{glob_prec:.1f}%** ({tot_tp}/{tot_code}) | — | {tot_disp} | {tot_dur:.1f}s | — | — |"
     )
     lines.append("")
@@ -201,6 +209,28 @@ def format_results_markdown(
         else:
             items = ", ".join(f"`{m['expected_id']}` ({m['vuln_class']}, `{m['file']}`)" for m in missed)
             lines.append(f"- **`{sc['target']}`** ({len(missed)} manquées) : {items}")
+    lines.append("")
+    lines.append("### Santé LLM & Vérification (R1 / R3 / R5)")
+    lines.append("")
+    has_llm_cov = False
+    for r in rows:
+        cov = r.get("coverage") or {}
+        cands = cov.get("candidates") or {}
+        llm_info = cov.get("llm") or {}
+        if cands or llm_info:
+            has_llm_cov = True
+            total_b = int(llm_info.get("batches") or llm_info.get("batches_total") or 0)
+            failed_b = int(llm_info.get("failed_batches") or 0)
+            fail_pct = (failed_b * 100.0 / total_b) if total_b else 0.0
+            gen_cands = int(cands.get("total_generated") or cands.get("total") or 0)
+            lines.append(
+                f"- **`{r['score']['target']}`** : candidats={gen_cands} "
+                f"(vérifiés={cands.get('verified', 0)}, non vérifiés={cands.get('unverified_count', 0)}, "
+                f"CONFIRMED={cands.get('confirmed', 0)}, UNCERTAIN={cands.get('uncertain', 0)}, REFUTED={cands.get('refuted', 0)}) "
+                f"| lots LLM en échec={failed_b}/{total_b} ({fail_pct:.1f}%)"
+            )
+    if not has_llm_cov:
+        lines.append("_Aucune donnée `coverage.json` disponible._")
     lines.append("")
     lines.append("### Comptes par règle (top 10 code/CI/CD — R11)")
     lines.append("")
@@ -267,6 +297,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 clone_dir = clone_pinned_target(t["repo"], t["commit"], work_root / "repos" / name)
             runs_findings: list[list[dict[str, Any]]] = []
+            first_candidates: list[dict[str, Any]] = []
+            first_coverage: dict[str, Any] = {}
             run_info: dict[str, Any] = {}
             repeat_n = max(1, int(args.repeat))
             for rep in range(repeat_n):
@@ -286,15 +318,25 @@ def main(argv: list[str] | None = None) -> int:
                 compact_path = out_dir / "findings-compact.json"
                 f_list = json.loads(compact_path.read_text(encoding="utf-8")).get("findings") or [] if compact_path.is_file() else []
                 runs_findings.append(f_list)
+                if rep == 0:
+                    cand_path = out_dir / "candidates.json"
+                    if cand_path.is_file():
+                        cdoc = json.loads(cand_path.read_text(encoding="utf-8"))
+                        first_candidates = list(cdoc.get("candidates") or []) + list(cdoc.get("trimmed_candidates") or [])
+                    cov_path = out_dir / "coverage.json"
+                    if cov_path.is_file():
+                        first_coverage = json.loads(cov_path.read_text(encoding="utf-8"))
 
             findings = runs_findings[0]
             jacc = score.jaccard_stability(runs_findings[0], runs_findings[1]) if len(runs_findings) >= 2 else None
             both = score.score_both(findings, gt_data, adjudication=adj_data)
             sc_s = both["strict"]
             sc = both["lenient"]
+            sc_pot = score.score_potential_with_candidates(findings, first_candidates, gt_data)
             print(
                 f"[bench] {name}: strict={sc_s['confirmed_matched']}/{sc_s['expected_total']} ({sc_s['recall_confirmed']*100:.1f}%) "
                 f"| souple={sc['expected_matched']}/{sc['expected_total']} ({sc['recall']*100:.1f}%) "
+                f"| plafond={sc_pot['expected_matched']}/{sc_pot['expected_total']} ({sc_pot['recall']*100:.1f}%) "
                 f"| précision(gt)={sc['precision']*100:.1f}% "
                 + (f"| jaccard={jacc:.4f} " if jacc is not None else "")
                 + f"| affichés={sc['displayed_total']} | durée={run_info['duration_s']}s"
@@ -310,6 +352,8 @@ def main(argv: list[str] | None = None) -> int:
                     "run": run_info,
                     "score": sc,
                     "score_strict": sc_s,
+                    "score_potential": sc_pot,
+                    "coverage": first_coverage,
                     "jaccard": jacc,
                     "top_rules": code_rule_counts.most_common(10),
                 }

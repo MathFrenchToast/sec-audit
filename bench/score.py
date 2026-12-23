@@ -425,8 +425,40 @@ def score_findings(
         "adjudicated_fp": adj_fp,
         "adjudicated_unreviewed": adj_unreviewed,
         "adjudicated_precision": adj_precision,
+        "adjudication_source": str((adjudication or {}).get("adjudication_source") or ("human" if judgments else "")),
         "matched": matches_detail,
         "missed": missed,
+    }
+
+
+def score_potential_with_candidates(
+    findings: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    ground_truth: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute ceiling recall if all unverified/trimmed candidates were verified (R2)."""
+    pseudo_findings: list[dict[str, Any]] = list(findings)
+    for c in candidates:
+        if not isinstance(c, dict):
+            continue
+        pseudo_findings.append(
+            {
+                "id": str(c.get("candidate_id") or "cd"),
+                "category": "sast",
+                "verdict": "CONFIRMED",
+                "rule_id": str(c.get("rule_id") or ""),
+                "file": str(c.get("file") or ""),
+                "line": c.get("line"),
+                "cwe": list(c.get("cwe") or []),
+                "message": str(c.get("message") or ""),
+            }
+        )
+    sc = score_findings(pseudo_findings, ground_truth, strict=False)
+    return {
+        "expected_matched": sc["expected_matched"],
+        "expected_total": sc["expected_total"],
+        "recall": sc["recall"],
+        "candidates_considered": len(candidates),
     }
 
 

@@ -4,4 +4,7 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/api/invoices/{invoiceId:guid}", GetInvoice).RequireAuthorization();
 app.MapDelete("/api/health", CheckHealth).AllowAnonymous();
+var v1 = app.MapGroup("/api/v1").RequireAuthorization();
+v1.MapGet("/reports/{reportId:int}", GetReport);
+v1.MapPost("/public-ping", Ping).AllowAnonymous();
 app.Run();
