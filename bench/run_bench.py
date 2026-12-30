@@ -69,6 +69,7 @@ def run_sec_audit_on_target(
     llm_provider: str | None = None,
     llm_model: str | None = None,
     llm_timeout: str = "15m",
+    time_budget: str | None = None,
     offline: bool = True,
 ) -> dict[str, Any]:
     """Invoke bin/sec-audit against target_dir with output isolated in out_dir."""
@@ -80,33 +81,55 @@ def run_sec_audit_on_target(
         cmd.extend(["--llm", llm_provider, "--llm-timeout", llm_timeout])
         if llm_model:
             cmd.extend(["--llm-model", llm_model])
+        if time_budget:
+            cmd.extend(["--time-budget", time_budget])
     cmd.append(str(target_dir))
 
     t0 = time.monotonic()
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     elapsed = round(time.monotonic() - t0, 1)
 
-    manifest: dict[str, Any] = {}
-    manifest_path = out_dir / "scan-manifest.json"
-    if manifest_path.is_file():
+    def _read_json(path: Path) -> dict[str, Any]:
+        if not path.is_file():
+            return {}
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
         except (OSError, json.JSONDecodeError):
-            pass
+            return {}
 
-    llm_metrics: dict[str, Any] = {}
-    metrics_path = out_dir / "llm-metrics.json"
-    if metrics_path.is_file():
-        try:
-            llm_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pass
+    manifest = _read_json(out_dir / "scan-manifest.json")
+    llm_metrics = _read_json(out_dir / "llm-metrics.json")
+    verify_doc = _read_json(out_dir / "verified-candidates.json")
+    logic_doc = _read_json(out_dir / "logic-audit.json")
+
+    inv_dur = float((manifest.get("inventory") or {}).get("duration_s") or 0.0)
+    scanners_dur = sum(
+        float((s or {}).get("duration_s") or 0.0)
+        for s in (manifest.get("scanners") or {}).values()
+        if isinstance(s, dict)
+    )
+    verify_sum = verify_doc.get("summary") or {}
+    logic_sum = logic_doc.get("summary") or {}
+    phases_meta = llm_metrics.get("phases") or {}
+    triage_dur = float(((phases_meta.get("triage") or {}).get("duration_seconds")) or 0.0)
+    logic_dur = float(logic_sum.get("duration_s") or ((phases_meta.get("logic") or {}).get("duration_seconds")) or 0.0)
+    verify_dur = float(verify_sum.get("duration_s") or 0.0)
 
     return {
         "exit_code": res.returncode,
         "duration_s": elapsed,
+        "time_budget": time_budget,
         "manifest": manifest,
         "llm_metrics": llm_metrics,
+        "phase_durations": {
+            "phase1_s": round(inv_dur + scanners_dur, 1),
+            "verify_s": round(verify_dur, 1),
+            "triage_s": round(triage_dur, 1),
+            "logic_s": round(logic_dur, 1),
+        },
+        "verify_summary": verify_sum,
+        "logic_summary": logic_sum,
         "stderr_tail": (res.stderr or "")[-600:],
     }
 
@@ -210,24 +233,62 @@ def format_results_markdown(
             items = ", ".join(f"`{m['expected_id']}` ({m['vuln_class']}, `{m['file']}`)" for m in missed)
             lines.append(f"- **`{sc['target']}`** ({len(missed)} manquées) : {items}")
     lines.append("")
-    lines.append("### Santé LLM & Vérification (R1 / R3 / R5)")
+    lines.append("### Santé LLM, Durées par phase & Budget (R1 / R3 / R4 / R5)")
     lines.append("")
     has_llm_cov = False
     for r in rows:
         cov = r.get("coverage") or {}
+        run = r.get("run") or {}
+        pdur = run.get("phase_durations") or {}
         cands = cov.get("candidates") or {}
+        eps = cov.get("endpoints") or {}
         llm_info = cov.get("llm") or {}
-        if cands or llm_info:
+        logic_sum = run.get("logic_summary") or {}
+        if cands or llm_info or pdur:
             has_llm_cov = True
             total_b = int(llm_info.get("batches") or llm_info.get("batches_total") or 0)
             failed_b = int(llm_info.get("failed_batches") or 0)
             fail_pct = (failed_b * 100.0 / total_b) if total_b else 0.0
             gen_cands = int(cands.get("total_generated") or cands.get("total") or 0)
+            unver_reasons = Counter(
+                str(u.get("reason") or "unknown").split(":")[0]
+                for u in (cands.get("unverified") or [])
+                if isinstance(u, dict)
+            )
+            unver_str = (
+                ", ".join(f"{k}={v}" for k, v in unver_reasons.most_common())
+                if unver_reasons
+                else "aucun"
+            )
+            ep_total = int(eps.get("total") or 0)
+            ep_rev = int(eps.get("reviewed") or 0)
+            ep_skip_list = list(eps.get("skipped") or [])
+            ep_skip_reasons = Counter(
+                str(s.get("reason") or "unknown").split(":")[0]
+                for s in ep_skip_list
+                if isinstance(s, dict)
+            )
+            ep_skip_str = (
+                ", ".join(f"{k}={v}" for k, v in ep_skip_reasons.most_common())
+                if ep_skip_reasons
+                else "aucun"
+            )
+            dur_str = (
+                f"Phase1={pdur.get('phase1_s', 0)}s, D4={pdur.get('verify_s', 0)}s, "
+                f"Phase2={pdur.get('triage_s', 0)}s, D5={pdur.get('logic_s', 0)}s"
+                + (f" (budget={run['time_budget']})" if run.get("time_budget") else "")
+            )
+            d5_cur = (
+                f"D5 C/U/R={logic_sum.get('confirmed', 0)}/{logic_sum.get('uncertain', 0)}/{logic_sum.get('refuted', 0)}"
+                if logic_sum
+                else "D5=—"
+            )
             lines.append(
-                f"- **`{r['score']['target']}`** : candidats={gen_cands} "
-                f"(vérifiés={cands.get('verified', 0)}, non vérifiés={cands.get('unverified_count', 0)}, "
-                f"CONFIRMED={cands.get('confirmed', 0)}, UNCERTAIN={cands.get('uncertain', 0)}, REFUTED={cands.get('refuted', 0)}) "
-                f"| lots LLM en échec={failed_b}/{total_b} ({fail_pct:.1f}%)"
+                f"- **`{r['score']['target']}`** : durées [{dur_str}] | "
+                f"D4 candidats={gen_cands} (vérifiés={cands.get('verified', 0)}, non vérifiés={cands.get('unverified_count', 0)} [{unver_str}], "
+                f"C/U/R={cands.get('confirmed', 0)}/{cands.get('uncertain', 0)}/{cands.get('refuted', 0)}) | "
+                f"D5 endpoints={ep_rev}/{ep_total} (non traités={len(ep_skip_list)} [{ep_skip_str}], {d5_cur}) | "
+                f"lots LLM en échec={failed_b}/{total_b} ({fail_pct:.1f}%)"
             )
     if not has_llm_cov:
         lines.append("_Aucune donnée `coverage.json` disponible._")
@@ -252,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--llm", type=str, default="auto", help="Provider LLM pour --full (défaut: auto)")
     parser.add_argument("--llm-model", type=str, default=None, help="Modèle LLM optionnel")
     parser.add_argument("--llm-timeout", type=str, default="15m", help="Timeout par phase LLM")
+    parser.add_argument("--time-budget", type=str, default=None, help="Budget de temps global transmis à bin/sec-audit (ex: 45m)")
     parser.add_argument("--cache-dir", type=Path, default=None, help="Dossier de cache temporaire pour les clones (jamais exécutés)")
     parser.add_argument("--repeat", type=int, default=1, help="Nombre de runs identiques par cible (2 -> calcule l'indice de Jaccard)")
     parser.add_argument("--append-results", action="store_true", help="Ajoute le tableau à bench/RESULTS.md")
@@ -314,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
                     llm_provider=args.llm if mode == "full" else None,
                     llm_model=args.llm_model,
                     llm_timeout=args.llm_timeout,
+                    time_budget=args.time_budget,
                 )
                 compact_path = out_dir / "findings-compact.json"
                 f_list = json.loads(compact_path.read_text(encoding="utf-8")).get("findings") or [] if compact_path.is_file() else []

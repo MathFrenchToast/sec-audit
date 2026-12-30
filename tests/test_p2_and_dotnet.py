@@ -558,6 +558,45 @@ class TestR11NoiseControlSpringStatelessAndPinningHygiene(unittest.TestCase):
             self.assertEqual(len(compact["findings"]), 1)
             self.assertIn("sec-audit.cicd.gha-unpinned-action", compact["findings"][0]["rule_id"])
 
+        # 1b. Proposition 1: redundant pure-SCA Opengrep JSON rules (package-dependencies-check) are dropped before candidate generation
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "out"
+            out.mkdir()
+            sarif_sca = {
+                "version": "2.1.0",
+                "runs": [
+                    {
+                        "tool": {"driver": {"name": "Opengrep", "rules": []}},
+                        "results": [
+                            {
+                                "ruleId": "rules.community.json.npm.security.package-dependencies-check",
+                                "level": "warning",
+                                "message": {"text": "npm dep check"},
+                                "locations": [{"physicalLocation": {"artifactLocation": {"uri": "/src/package.json"}, "region": {"startLine": 10}}}],
+                            },
+                            {
+                                "ruleId": "rules.community.json.aws.security.public-s3-bucket",
+                                "level": "error",
+                                "message": {"text": "public s3"},
+                                "locations": [{"physicalLocation": {"artifactLocation": {"uri": "/src/iam.json"}, "region": {"startLine": 5}}}],
+                            },
+                        ],
+                    }
+                ],
+            }
+            (out / "opengrep.sarif").write_text(json.dumps(sarif_sca), encoding="utf-8")
+            compact_sca = build_compact_report(out, "prop1-demo")
+            self.assertEqual([f["rule_id"] for f in compact_sca["findings"]], ["rules.community.json.aws.security.public-s3-bucket"])
+
+        # 1c. Agent pre-adjudication MUST NOT produce an adjudicated_precision score (only human adjudication counts)
+        gt_adj = {"target": "adj-demo", "expected": []}
+        sc_agent = score.score_findings(
+            [{"id": "F-1", "category": "sast", "verdict": "CONFIRMED", "file": "a.js", "line": 10}],
+            gt_adj,
+            adjudication={"adjudication_source": "agent_pre_adjudicated", "judgments": [{"file": "a.js", "line_range": [9, 11], "label": "TP"}]},
+        )
+        self.assertIsNone(sc_agent["adjudicated_precision"])
+
         # 2. Ceiling recall score_potential_with_candidates
         gt = {
             "target": "ceil",

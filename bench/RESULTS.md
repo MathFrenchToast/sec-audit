@@ -232,3 +232,26 @@ _Post-validation live (agy, repeat=2) — OWASP NodeGoat_
 ### Comptes par règle (top 10 code/CI/CD — R11)
 
 - **`nodegoat`** : `rules.community.json.npm.security.package-dependencies-check`=31, `logic.other`=16, `logic.xss`=11, `rules.custom.sec-audit.cicd.gha-unpinned-action`=6, `rules.community.html.security.plaintext-http-link`=5, `rules.community.javascript.lang.security.audit.code-string-concat`=3, `logic.nosqli`=3, `logic.missing_authz`=3, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=2, `logic.idor`=2
+
+---
+
+## Run 2026-12-23 18:20 UTC — commit `98b0644` (`full`)
+
+_Prop 1 + budget 45m live (agy, repeat=2) — OWASP crAPI_
+
+| Cible | Rappel strict (`@CONFIRMED`, ±3) | Rappel souple | Rappel si tout vérifié | Précision (GT / Adjudiquée) | Jaccard | Findings affichés | Durée | Coût LLM | Détail strict par classe |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `crapi` | **4/8** (50.0%) | 5/8 (62.5%) | 5/8 (62.5%) | 3.2% (8/252) | 0.9069 | 606 | 2431.5s | 292 136 tok | `command_injection` 2/2, `idor` 1/4, `nosqli` 0/1, `ssrf` 1/1 |
+| **TOTAL** | **4/8** (50.0%) | 5/8 (62.5%) | 5/8 (62.5%) | **3.2%** (8/252) | — | 606 | 2431.5s | — | — |
+
+### Failles manquées (baseline)
+
+- **`crapi`** (3 manquées) : `cr-03` (idor, `services/workshop/crapi/shop/views.py`), `cr-05` (idor, `services/workshop/crapi/merchant/views.py`), `cr-08` (nosqli, `services/community/api/controllers/coupon_controller.go`)
+
+### Santé LLM, Durées par phase & Budget (R1 / R3 / R4 / R5)
+
+- **`crapi`** : durées [Phase1=14.0s, D4=866.5s, Phase2=464.0s, D5=1080.9s (budget=45m)] | D4 candidats=91 (vérifiés=83, non vérifiés=8 [batch_failed=8], C/U/R=30/4/49) | D5 endpoints=46/66 (non traités=20 [batch_failed=20], D5 C/U/R=86/0/0) | lots LLM en échec=10/88 (11.4%)
+
+### Comptes par règle (top 10 code/CI/CD — R11)
+
+- **`crapi`** : `rules.custom.sec-audit.cicd.gha-unpinned-action`=54, `rules.community.generic.nginx.security.request-host-used`=36, `logic.missing_authz`=29, `logic.other`=23, `logic.idor`=15, `rules.custom.sec-audit.supply-chain.dockerfile-unpinned-base-image`=13, `rules.custom.sec-audit.python.tls-verify-disabled`=10, `rules.community.yaml.kubernetes.security.allow-privilege-escalation-no-securitycontext`=10, `rules.community.yaml.kubernetes.security.writable-filesystem-container`=10, `rules.community.yaml.kubernetes.security.run-as-non-root`=9

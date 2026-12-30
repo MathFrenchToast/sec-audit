@@ -385,12 +385,14 @@ def score_findings(
     tp_findings = sum(1 for i in denom_indices if i in matched_finding_indices)
     precision = round(tp_findings / len(denom_indices), 4) if denom_indices else 0.0
 
-    # Adjudicated precision (R2): only computed when an adjudication file with judgments exists
+    # Adjudicated precision (R2): only computed when a HUMAN-validated adjudication file with judgments exists
     judgments = list((adjudication or {}).get("judgments") or [])
+    adj_source = str((adjudication or {}).get("adjudication_source") or ("human" if judgments else "")).strip().lower()
+    is_human_adj = bool(judgments) and adj_source == "human"
     adj_tp = 0
     adj_fp = 0
     adj_unreviewed = 0
-    if judgments:
+    if is_human_adj:
         for i in denom_indices:
             if i in matched_finding_indices:
                 adj_tp += 1
@@ -403,7 +405,7 @@ def score_findings(
             else:
                 adj_unreviewed += 1
 
-    adj_precision = round(adj_tp / (adj_tp + adj_fp), 4) if (judgments and (adj_tp + adj_fp) > 0) else None
+    adj_precision = round(adj_tp / (adj_tp + adj_fp), 4) if (is_human_adj and (adj_tp + adj_fp) > 0) else None
 
     return {
         "mode": "strict" if strict else "lenient",

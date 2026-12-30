@@ -16,6 +16,7 @@ from sec_audit.candidates import (
     build_candidates_report,
     build_initial_coverage,
     classify_finding_profile,
+    is_redundant_sca_json_rule,
 )
 from sec_audit.reachability import annotate_sca_reachability
 
@@ -595,6 +596,8 @@ def build_compact_report(
     )
     deduped_all: list[dict[str, Any]] = []
     for item in all_findings_ordered:
+        if is_redundant_sca_json_rule(item):
+            continue
         rid = str(item.get("rule_id") or "")
         key = (item["scanner"], rid, item["file"], item["line"])
         if key in seen:

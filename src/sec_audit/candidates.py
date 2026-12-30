@@ -154,6 +154,27 @@ def build_rules_index(
     }
 
 
+REDUNDANT_SCA_JSON_RULE_RE = re.compile(
+    r"(?i)(?:package-dependencies-check|"
+    r"(?:^|\.)json\.(?:npm|yarn|pnpm|composer|pip|poetry|cargo|maven|gradle|nuget)\.[^.]*\."
+    r"(?:.*(?:dependenc|lockfile|package-version|vulnerable-package)))"
+)
+
+
+def is_redundant_sca_json_rule(finding: dict[str, Any]) -> bool:
+    """Return True for Opengrep JSON rules that duplicate Trivy SCA on dependency manifests (Prop 1)."""
+    if str(finding.get("scanner") or "").lower() != "opengrep":
+        return False
+    rid = str(finding.get("rule_id") or "")
+    if REDUNDANT_SCA_JSON_RULE_RE.search(rid):
+        return True
+    fpath = str(finding.get("file") or "").lower()
+    if fpath.endswith(("package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.json", "composer.lock")):
+        if ".json." in rid.lower() and ("dependenc" in rid.lower() or "npm.security" in rid.lower()):
+            return True
+    return False
+
+
 def classify_finding_profile(finding: dict[str, Any], rules_index: dict[str, Any] | None) -> str:
     """Return 'detect' or 'candidate' for a normalized finding (D3)."""
     if str(finding.get("scanner") or "") != "opengrep":
