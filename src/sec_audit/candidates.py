@@ -10,6 +10,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from sec_audit.path_utils import is_test_path, is_tooling_script_path
+
 DEFAULT_MAX_CANDIDATES = 400
 
 SINK_KIND_TO_CWES: dict[str, list[str]] = {
@@ -255,10 +257,14 @@ def build_candidates_report(
 
     raw_candidates: list[dict[str, Any]] = []
     occ_counter: Counter[tuple[str, str, str]] = Counter()
+    excluded_test_candidates = 0
 
-    # 1. Candidates from Opengrep audit / LOW-confidence rules
+    # 1. Candidates from Opengrep audit / LOW-confidence rules (skip multi-stack test suites)
     for f in candidate_findings:
         file_path = str(f.get("file") or "N/A")
+        if is_test_path(file_path):
+            excluded_test_candidates += 1
+            continue
         rule_id = str(f.get("rule_id") or "unknown")
         line = f.get("line")
         occ_key = ("opengrep-audit", rule_id, file_path)
@@ -284,7 +290,7 @@ def build_candidates_report(
             }
         )
 
-    # 2. Uncovered sinks from surface.json become sink-inventory candidates
+    # 2. Uncovered sinks from surface.json become sink-inventory candidates (skip multi-stack test suites)
     covered_locations: list[tuple[str, int]] = []
     for item in candidate_findings + detect_findings:
         if item.get("file") and isinstance(item.get("line"), int):
@@ -296,6 +302,9 @@ def build_candidates_report(
         sk_id = str(sk.get("sink_id") or "")
         sk_kind = str(sk.get("kind") or "other")
         if not sk_file or not isinstance(sk_line, int):
+            continue
+        if is_test_path(sk_file):
+            excluded_test_candidates += 1
             continue
         already_covered = any(
             cf == sk_file and abs(cl - sk_line) <= 5
@@ -321,12 +330,33 @@ def build_candidates_report(
             }
         )
 
-    # 3. Prioritize: (0) auth:absent endpoint -> (1) linked to sink -> (2) CWE severity descending
+    # 2b. Deduplicate overlapping candidates on the same (file, line ±2, CWE set)
+    deduped_candidates: list[dict[str, Any]] = []
+    for c in raw_candidates:
+        c_cwes = tuple(sorted(str(x).upper() for x in (c.get("cwe") or [])))
+        c_line = int(c.get("line") or 0)
+        duplicate = False
+        if c_cwes:
+            for existing in deduped_candidates:
+                if existing["file"] != c["file"]:
+                    continue
+                ex_cwes = tuple(sorted(str(x).upper() for x in (existing.get("cwe") or [])))
+                if ex_cwes == c_cwes and abs(int(existing.get("line") or 0) - c_line) <= 2:
+                    duplicate = True
+                    break
+        if not duplicate:
+            deduped_candidates.append(c)
+    raw_candidates = deduped_candidates
+
+    # 3. Prioritize: (0) auth:absent endpoint -> (1) linked to sink (app code) -> (2) other app code -> (3) unlinked tooling scripts
     def _priority_key(c: dict[str, Any]) -> tuple[int, int, str, int, str]:
         has_unauth_ep = any(ep_auth_by_id.get(ep_id) == "absent" for ep_id in c["related_endpoints"])
         has_sink = bool(c["related_sinks"]) or c["source"] == "sink-inventory"
+        is_unlinked_tooling = (not c["related_endpoints"]) and is_tooling_script_path(c["file"])
         if has_unauth_ep:
             tier = 0
+        elif is_unlinked_tooling:
+            tier = 3
         elif has_sink:
             tier = 1
         else:
@@ -376,6 +406,7 @@ def build_candidates_report(
     coverage_meta = {
         "total": len(kept),
         "total_generated": total_generated,
+        "excluded_test_candidates": excluded_test_candidates,
         "trimmed_count": len(trimmed),
         "trimmed_ids": [c["candidate_id"] for c in trimmed],
         "dropped_count": len(trimmed),

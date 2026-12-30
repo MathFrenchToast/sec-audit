@@ -24,15 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from sec_audit.issue_db import scan_file_hashes
-
-TEST_PATH_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|specs?|fixtures?|mocks?)(?:/|$)|(?:\.test\.|\.spec\.|_test\.|^test_)",
-    re.IGNORECASE,
-)
-
-
-def is_test_path(rel_path: str) -> bool:
-    return bool(TEST_PATH_RE.search((rel_path or "").replace("\\", "/")))
+from sec_audit.path_utils import is_test_path
 
 # Common PyPI distribution name -> Python import module name mappings
 PYPI_MODULE_ALIASES: dict[str, tuple[str, ...]] = {

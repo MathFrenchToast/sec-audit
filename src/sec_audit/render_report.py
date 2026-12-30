@@ -19,13 +19,14 @@ import argparse
 import html
 import json
 import re
+import subprocess
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sec_audit.issue_db import extract_llm_output_meta
+from sec_audit.issue_db import extract_llm_output_meta, is_core_security_path
 from sec_audit.normalize import redact_snippet
 
 SEVERITY_ORDER = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
@@ -61,6 +62,268 @@ PINNING_HYGIENE_RULE_TOKENS = (
 )
 
 NON_APP_STACK_LANGS = frozenset({"html", "yaml", "dockerfile", "sql", "makefile", "terraform"})
+NON_APP_ERROR_EXTENSIONS = frozenset({".sh", ".bash", ".zsh", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".md", ".txt", ""})
+SECURITY_HOP_TOKENS = ("guard", "middleware", "auth", "policy", "permission", "role", "tenant", "filter", "interceptor")
+SINK_MERGE_LINE_TOLERANCE = 5
+HOP_GROUP_LINE_TOLERANCE = 3
+
+
+def _detect_git_context(src_dir: Path | None) -> dict[str, str] | None:
+    """Return {'sha': short_sha, 'branch': branch_name} for src_dir if it is a Git repository."""
+    if src_dir is None or not src_dir.is_dir():
+        return None
+    try:
+        sha_res = subprocess.run(
+            ["git", "-C", str(src_dir), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if sha_res.returncode != 0 or not sha_res.stdout.strip():
+            return None
+        br_res = subprocess.run(
+            ["git", "-C", str(src_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        branch = br_res.stdout.strip() if br_res.returncode == 0 else ""
+        return {"sha": sha_res.stdout.strip(), "branch": branch}
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _format_gate_status(gate_data: dict[str, Any] | None) -> tuple[str, str]:
+    """Return (label, css_class) describing the CI gate state from gate.json."""
+    if not isinstance(gate_data, dict):
+        return "inactif (--fail-on none)", "triage-fp"
+    spec = str(gate_data.get("spec") or "none").strip()
+    if not spec or spec.lower() == "none":
+        return "inactif (--fail-on none)", "triage-fp"
+    passed = bool(gate_data.get("passed"))
+    violations = gate_data.get("violations") or []
+    if passed:
+        return f"PASSÉ ({spec})", "sev-LOW"
+    return f"ÉCHOUÉ ({spec} — {len(violations)} violation(s))", "sev-CRITICAL"
+
+
+def _format_scanner_status_entry(scanner: str, status: str, files_in_error: dict[str, list[str]]) -> str:
+    """Format scanner status with concise non-app vs app error breakdown when status is partial."""
+    base = f"`{scanner}`={status}"
+    err_files = [str(f) for f in (files_in_error.get(scanner) or []) if f]
+    if str(status).lower() != "partial" or not err_files:
+        return base
+    non_app = 0
+    app_err = 0
+    exts: set[str] = set()
+    for fp in err_files:
+        ext = Path(fp).suffix.lower()
+        if ext in NON_APP_ERROR_EXTENSIONS or Path(fp).name.lower() in ("gradlew", "dockerfile", "makefile"):
+            non_app += 1
+            exts.add(ext or "shell")
+        else:
+            app_err += 1
+    if app_err == 0 and non_app > 0:
+        ext_list = "/".join(sorted(exts)[:4])
+        return f"{base} ({non_app} fichier(s) {ext_list} non parsé(s), 0 erreur code applicatif)"
+    return f"{base} ({len(err_files)} fichier(s) non parsé(s) dont {app_err} code applicatif)"
+
+
+def _is_security_control_hop(rel_path: str) -> bool:
+    low = (rel_path or "").replace("\\", "/").lower()
+    if not low:
+        return False
+    if is_core_security_path(low):
+        return True
+    name = Path(low).name
+    return any(tok in name for tok in SECURITY_HOP_TOKENS)
+
+
+def _extract_entry_label(item: dict[str, Any]) -> str | None:
+    for st in item.get("trace") or []:
+        if isinstance(st, dict) and str(st.get("role") or "").lower() == "entry" and st.get("file"):
+            ln = st.get("line")
+            return f"{st['file']}:{ln}" if ln else str(st["file"])
+    return item.get("matched_endpoint_id") or item.get("ref") or None
+
+
+def _merge_confirmed_by_sink(confirmed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deterministically deduplicate CONFIRMED findings hitting the same (vuln_class, file, line ±5)."""
+    merged: list[dict[str, Any]] = []
+    for item in confirmed:
+        vcls = item["vuln_class"]
+        fpath = item["file"]
+        line_no = item.get("line")
+        target: dict[str, Any] | None = None
+        for existing in merged:
+            if existing["vuln_class"] != vcls or existing["file"] != fpath:
+                continue
+            ex_line = existing.get("line")
+            if isinstance(line_no, int) and isinstance(ex_line, int):
+                if abs(line_no - ex_line) <= SINK_MERGE_LINE_TOLERANCE:
+                    target = existing
+                    break
+            elif line_no is None and ex_line is None:
+                target = existing
+                break
+
+        entry_lbl = _extract_entry_label(item)
+        if target is None:
+            copy = dict(item)
+            copy["sources"] = [item["source"]]
+            copy["merged_count"] = 1
+            copy["merged_refs"] = [r for r in [item.get("ref")] if r]
+            copy["affected_entries"] = [entry_lbl] if entry_lbl else []
+            merged.append(copy)
+            continue
+
+        # Merge into existing sink representative
+        target["merged_count"] = int(target.get("merged_count") or 1) + 1
+        if item["source"] not in target["sources"]:
+            target["sources"].append(item["source"])
+        if item.get("ref") and item["ref"] not in target["merged_refs"]:
+            target["merged_refs"].append(item["ref"])
+        if entry_lbl and entry_lbl not in target["affected_entries"]:
+            target["affected_entries"].append(entry_lbl)
+        for c in item.get("cwe") or []:
+            if c not in target["cwe"]:
+                target["cwe"].append(c)
+
+        # Keep higher severity and richer proof trace / text
+        item_sev_rank = SEVERITY_RANK.get(item["severity"], 99)
+        tgt_sev_rank = SEVERITY_RANK.get(target["severity"], 99)
+        if item_sev_rank < tgt_sev_rank:
+            target["severity"] = item["severity"]
+            target["base_severity"] = item["base_severity"]
+            if item.get("preconditions"):
+                target["preconditions"] = item["preconditions"]
+            if item.get("missing_control"):
+                target["missing_control"] = item["missing_control"]
+            if item.get("remediation"):
+                target["remediation"] = item["remediation"]
+        else:
+            if not target.get("preconditions") and item.get("preconditions"):
+                target["preconditions"] = item["preconditions"]
+            if not target.get("missing_control") and item.get("missing_control"):
+                target["missing_control"] = item["missing_control"]
+            if not target.get("remediation") and item.get("remediation"):
+                target["remediation"] = item["remediation"]
+
+        if len(item.get("trace") or []) > len(target.get("trace") or []):
+            target["trace"] = list(item["trace"])
+            if item.get("line") is not None:
+                target["line"] = item["line"]
+        if not item.get("uninventoried_entry"):
+            target["uninventoried_entry"] = False
+    return merged
+
+
+def group_confirmed_by_root_cause(confirmed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group sink-deduplicated CONFIRMED findings by shared security-control hop or shared (vuln_class, file)."""
+    if not confirmed:
+        return []
+
+    # 1. Detect security-control hops shared by >= 2 findings of the same vuln_class
+    hop_clusters: list[dict[str, Any]] = []
+    for idx, item in enumerate(confirmed):
+        vcls = item["vuln_class"]
+        sec_hops = [
+            st
+            for st in (item.get("trace") or [])
+            if isinstance(st, dict)
+            and str(st.get("role") or "").lower() == "hop"
+            and st.get("file")
+            and _is_security_control_hop(str(st["file"]))
+        ]
+        for hop in sec_hops:
+            hf = str(hop["file"])
+            hl = hop.get("line") if isinstance(hop.get("line"), int) else 0
+            matched_cluster = None
+            for cl in hop_clusters:
+                if cl["vuln_class"] == vcls and cl["file"] == hf and abs(cl["line"] - hl) <= HOP_GROUP_LINE_TOLERANCE:
+                    matched_cluster = cl
+                    break
+            if matched_cluster is None:
+                hop_clusters.append({"vuln_class": vcls, "file": hf, "line": hl, "member_idxs": {idx}})
+            else:
+                matched_cluster["member_idxs"].add(idx)
+
+    # Sort shared hop clusters by size descending so the strongest shared root cause wins
+    shared_hops = [cl for cl in hop_clusters if len(cl["member_idxs"]) >= 2]
+    shared_hops.sort(key=lambda cl: (-len(cl["member_idxs"]), cl["file"], cl["line"]))
+
+    assigned: set[int] = set()
+    groups: list[dict[str, Any]] = []
+
+    for cl in shared_hops:
+        members_idx = sorted(i for i in cl["member_idxs"] if i not in assigned)
+        if len(members_idx) < 2:
+            continue
+        assigned.update(members_idx)
+        members = [confirmed[i] for i in members_idx]
+        anchor = f"{cl['file']}:{cl['line']}" if cl["line"] else cl["file"]
+        groups.append(_build_root_cause_group(members, root_cause_kind="shared_hop", root_cause_label=anchor))
+
+    # 2. Group remaining findings that share the exact same (vuln_class, file)
+    by_file_class: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for idx, item in enumerate(confirmed):
+        if idx not in assigned:
+            by_file_class[(item["vuln_class"], item["file"])].append(idx)
+
+    for (vcls, fpath), idxs in by_file_class.items():
+        members = [confirmed[i] for i in idxs]
+        if len(members) >= 2:
+            groups.append(_build_root_cause_group(members, root_cause_kind="same_file", root_cause_label=fpath))
+        else:
+            m = members[0]
+            loc = f"{m['file']}:{m['line']}" if m.get("line") else m["file"]
+            groups.append(_build_root_cause_group(members, root_cause_kind="single", root_cause_label=loc))
+
+    groups.sort(
+        key=lambda g: (
+            SEVERITY_RANK.get(g["severity"], 99),
+            -int(g["total_occurrences"]),
+            g["vuln_class"],
+            g["root_cause_label"],
+        )
+    )
+    return groups
+
+
+def _build_root_cause_group(
+    members: list[dict[str, Any]],
+    *,
+    root_cause_kind: str,
+    root_cause_label: str,
+) -> dict[str, Any]:
+    ordered = sorted(
+        members,
+        key=lambda x: (
+            SEVERITY_RANK.get(x["severity"], 99),
+            -len(x.get("trace") or []),
+            x["file"],
+            int(x.get("line") or 0),
+        ),
+    )
+    primary = ordered[0]
+    cwes: list[str] = []
+    for m in ordered:
+        for c in m.get("cwe") or []:
+            if c not in cwes:
+                cwes.append(c)
+    total_occ = sum(int(m.get("merged_count") or 1) for m in ordered)
+    return {
+        "root_cause_kind": root_cause_kind,
+        "root_cause_label": root_cause_label,
+        "severity": primary["severity"],
+        "vuln_class": primary["vuln_class"],
+        "cwe": cwes,
+        "primary": primary,
+        "members": ordered,
+        "total_occurrences": total_occ,
+    }
 
 
 def is_pinning_hygiene_finding(finding: dict[str, Any]) -> bool:
@@ -331,7 +594,8 @@ def _collect_detection_findings(
             item["fingerprint"],
         )
 
-    confirmed = sorted((x for x in by_key.values() if x["verdict"] == "CONFIRMED"), key=_sort_key)
+    confirmed_raw = sorted((x for x in by_key.values() if x["verdict"] == "CONFIRMED"), key=_sort_key)
+    confirmed = sorted(_merge_confirmed_by_sink(confirmed_raw), key=_sort_key)
     uncertain = sorted((x for x in by_key.values() if x["verdict"] == "UNCERTAIN"), key=_sort_key)
     return confirmed, uncertain
 
@@ -722,6 +986,7 @@ def render_markdown_summary(
     verified_data: dict[str, Any] | None = None,
     logic_data: dict[str, Any] | None = None,
     src_dir: Path | None = None,
+    gate_data: dict[str, Any] | None = None,
 ) -> str:
     summary = data.get("summary", {})
     sev = summary.get("by_severity", {})
@@ -731,32 +996,50 @@ def render_markdown_summary(
     findings = data.get("findings", [])
 
     confirmed, uncertain = _collect_detection_findings(data, verified_data=verified_data, logic_data=logic_data)
-    confirmed_by_sev = {s: sum(1 for c in confirmed if c["severity"] == s) for s in SEVERITY_ORDER}
+    root_groups = group_confirmed_by_root_cause(confirmed)
+    confirmed_by_sev = {s: sum(1 for g in root_groups if g["severity"] == s) for s in SEVERITY_ORDER}
+    total_confirmed_occ = sum(int(g["total_occurrences"]) for g in root_groups)
     total_dur, total_cost, total_tokens = _compute_duration_and_cost(data, llm_metrics, coverage)
     cov_view = _build_coverage_summary_data(data, coverage, surface, logic_data, confirmed, uncertain)
     dep_groups, hygiene_findings = group_sca_dependencies(findings)
     pinning_groups = group_pinning_hygiene(findings)
     uncovered_stacks = _detect_uncovered_app_stacks(surface)
+    git_ctx = _detect_git_context(src_dir)
+    gate_label, _gate_cls = _format_gate_status(gate_data)
+    files_in_error_map = cov_view.get("files_in_error") or summary.get("files_in_error") or {}
 
     title = f"# Rapport d'audit de sécurité — {data.get('project', 'Projet')}"
     if not is_final:
         title += " (Synthèse déterministe)"
 
     cost_display = f"${total_cost:.4f}" if total_cost is not None else ("$0.00" if total_tokens == 0 else "N/A")
+    confirmed_occ_suffix = (
+        f" ({total_confirmed_occ} occurrences dédupliquées)" if total_confirmed_occ > len(root_groups) else ""
+    )
     lines = [
         title,
         "",
-        f"- **Date (UTC)** : `{data.get('generated_at', 'N/A')}`",
+        f"- **Date (UTC)** : `{data.get('generated_at', 'N/A')}`"
+        + (
+            f" | **Commit audité** : `{git_ctx['sha']}`"
+            + (f" (`{git_ctx['branch']}`)" if git_ctx.get("branch") else "")
+            if git_ctx
+            else ""
+        ),
         f"- **Durée & coût** : **{total_dur:.1f}s** | Coût LLM : **{cost_display}**"
         + (f" ({_format_int(total_tokens)} tokens)" if total_tokens else ""),
         f"- **Couverture** : {cov_view['one_line']}",
-        f"- **Failles confirmées (sévérité en contexte)** : **{len(confirmed)}** "
+        f"- **Gate CI** : {gate_label}",
+        f"- **Failles confirmées (causes racines, sévérité en contexte)** : **{len(root_groups)}**{confirmed_occ_suffix} "
         f"(CRITICAL={confirmed_by_sev['CRITICAL']}, HIGH={confirmed_by_sev['HIGH']}, "
         f"MEDIUM={confirmed_by_sev['MEDIUM']}, LOW={confirmed_by_sev['LOW']}, INFO={confirmed_by_sev['INFO']})",
         f"- **Findings bruts actifs** : **{summary.get('total_findings', 0)}** "
         f"(supprimés inline : {summary.get('suppressed_inline', 0)})",
         f"- **Statut scanners** : "
-        + ", ".join(f"`{k}`={v}" for k, v in (summary.get("scanner_status") or {}).items()),
+        + ", ".join(
+            _format_scanner_status_entry(k, str(v), files_in_error_map)
+            for k, v in (summary.get("scanner_status") or {}).items()
+        ),
         "",
     ]
 
@@ -770,18 +1053,30 @@ def render_markdown_summary(
             ]
         )
 
-    # 2. Failles confirmées
-    lines.extend([f"## Failles confirmées ({len(confirmed)})", ""])
-    if not confirmed:
+    # 2. Failles confirmées (regroupées par cause racine)
+    conf_heading = (
+        f"## Failles confirmées ({len(root_groups)} causes racines / {total_confirmed_occ} occurrences)"
+        if total_confirmed_occ > len(root_groups)
+        else f"## Failles confirmées ({len(root_groups)})"
+    )
+    lines.extend([conf_heading, ""])
+    if not root_groups:
         lines.append("_Aucune faille confirmée avec chemin de preuve vérifié sur ce run._")
         lines.append("")
     else:
-        for idx, item in enumerate(confirmed, start=1):
-            loc = f"{item['file']}:{item['line']}" if item.get("line") else item["file"]
-            cwe_str = f" ({', '.join(item['cwe'])})" if item.get("cwe") else ""
+        for idx, grp in enumerate(root_groups, start=1):
+            item = grp["primary"]
+            cwe_str = f" ({', '.join(grp['cwe'])})" if grp.get("cwe") else ""
             uninv = " — _entrée non inventoriée_" if item.get("uninventoried_entry") else ""
+            occ_tag = f" — **{grp['total_occurrences']} occurrences**" if grp["total_occurrences"] > 1 else ""
+            if grp["root_cause_kind"] == "shared_hop":
+                anchor = f"cause racine `{grp['root_cause_label']}`"
+            elif grp["root_cause_kind"] == "same_file":
+                anchor = f"`{grp['root_cause_label']}`"
+            else:
+                anchor = f"`{item['file']}:{item['line']}`" if item.get("line") else f"`{item['file']}`"
             lines.append(
-                f"### {idx}. [{item['severity']}] `{item['vuln_class']}`{cwe_str} — `{loc}`{uninv}"
+                f"### {idx}. [{grp['severity']}] `{grp['vuln_class']}`{cwe_str} — {anchor}{occ_tag}{uninv}"
             )
             lines.append("")
             if item.get("preconditions"):
@@ -791,7 +1086,7 @@ def render_markdown_summary(
             if item.get("remediation"):
                 lines.append(f"- **Remédiation** : {item['remediation']}")
             if item.get("trace"):
-                lines.append("- **Chemin de preuve** :")
+                lines.append("- **Chemin de preuve principal** :")
                 for st in item["trace"]:
                     st_loc = f"{st.get('file', 'N/A')}:{st.get('line', '?')}"
                     note = f" — {st.get('note')}" if st.get("note") else ""
@@ -802,6 +1097,15 @@ def render_markdown_summary(
                         for ex_ln in excerpt.splitlines():
                             lines.append(f"    {ex_ln}")
                         lines.append("    ```")
+            if len(grp["members"]) > 1 or int(item.get("merged_count") or 1) > 1:
+                lines.append("- **Localisations / endpoints affectés** :")
+                for m in grp["members"]:
+                    mloc = f"{m['file']}:{m['line']}" if m.get("line") else m["file"]
+                    entries = m.get("affected_entries") or []
+                    ent_part = f" (entrées : {', '.join(f'`{e}`' for e in entries[:6])})" if entries else ""
+                    mc = int(m.get("merged_count") or 1)
+                    mc_part = f" ×{mc}" if mc > 1 else ""
+                    lines.append(f"  - `[{m['severity']}]` `{mloc}`{mc_part}{ent_part}")
             lines.append("")
 
     # 3. À confirmer (UNCERTAIN)
@@ -1068,17 +1372,28 @@ def render_markdown_summary(
     return "\n".join(lines)
 
 
-def _render_confirmed_cards_html(confirmed: list[dict[str, Any]], src_dir: Path | None) -> str:
-    if not confirmed:
+def _render_confirmed_cards_html(root_groups: list[dict[str, Any]], src_dir: Path | None) -> str:
+    if not root_groups:
         return '<p class="muted">Aucune faille confirmée avec chemin de preuve vérifié sur ce run.</p>'
     cards: list[str] = []
-    for item in confirmed:
-        sev = html.escape(item["severity"], quote=True)
-        vcls = html.escape(item["vuln_class"], quote=True)
-        loc_raw = f"{item['file']}:{item['line']}" if item.get("line") else item["file"]
+    for grp in root_groups:
+        item = grp["primary"]
+        sev = html.escape(grp["severity"], quote=True)
+        vcls = html.escape(grp["vuln_class"], quote=True)
+        if grp["root_cause_kind"] == "shared_hop":
+            loc_raw = f"cause racine : {grp['root_cause_label']}"
+        elif grp["root_cause_kind"] == "same_file":
+            loc_raw = grp["root_cause_label"]
+        else:
+            loc_raw = f"{item['file']}:{item['line']}" if item.get("line") else item["file"]
         loc = html.escape(loc_raw, quote=True)
         cwe_tags = "".join(
-            f'<span class="tag">{html.escape(str(c), quote=True)}</span>' for c in (item.get("cwe") or [])
+            f'<span class="tag">{html.escape(str(c), quote=True)}</span>' for c in (grp.get("cwe") or [])
+        )
+        occ_badge = (
+            f'<span class="tag">{int(grp["total_occurrences"])} occurrences regroupées</span>'
+            if int(grp["total_occurrences"]) > 1
+            else ""
         )
         uninv_badge = (
             '<span class="badge triage-confirm">entrée non inventoriée</span>'
@@ -1100,6 +1415,31 @@ def _render_confirmed_cards_html(confirmed: list[dict[str, Any]], src_dir: Path 
                 f'<details class="trace-step" open>'
                 f'<summary><span class="tag">{idx}. {role}</span> <code>{st_loc}</code>{note_part}</summary>'
                 f"{excerpt_html}"
+                f"</details>"
+            )
+
+        members_html = ""
+        members = grp.get("members") or []
+        if len(members) > 1 or int(item.get("merged_count") or 1) > 1:
+            m_items: list[str] = []
+            for m in members:
+                mloc = html.escape(f"{m['file']}:{m['line']}" if m.get("line") else m["file"], quote=True)
+                msev = html.escape(str(m["severity"]), quote=True)
+                mc = int(m.get("merged_count") or 1)
+                mc_part = f" <span class=\"tag\">×{mc}</span>" if mc > 1 else ""
+                entries = m.get("affected_entries") or []
+                ent_part = (
+                    " — entrées : " + ", ".join(f"<code>{html.escape(str(e), quote=True)}</code>" for e in entries[:6])
+                    if entries
+                    else ""
+                )
+                m_items.append(
+                    f'<li><span class="badge sev-{msev}">{msev}</span> <code>{mloc}</code>{mc_part}{ent_part}</li>'
+                )
+            members_html = (
+                f'<details class="trace-step">'
+                f"<summary><strong>Localisations &amp; endpoints affectés ({int(grp['total_occurrences'])})</strong></summary>"
+                f"<ul>{''.join(m_items)}</ul>"
                 f"</details>"
             )
 
@@ -1130,9 +1470,9 @@ def _render_confirmed_cards_html(confirmed: list[dict[str, Any]], src_dir: Path 
             f'<span class="badge sev-{sev}">{sev}</span> '
             f'<code>{vcls}</code> '
             f'<code>{loc}</code> '
-            f"{cwe_tags} {uninv_badge}"
+            f"{occ_badge} {cwe_tags} {uninv_badge}"
             f"</div>"
-            f'<div class="finding-body">{pre_html}{ctrl_html}{rem_html}{trace_block}</div>'
+            f'<div class="finding-body">{pre_html}{ctrl_html}{rem_html}{trace_block}{members_html}</div>'
             f"</article>"
         )
     return "".join(cards)
@@ -1387,6 +1727,7 @@ def render_autonomous_html(
     verified_data: dict[str, Any] | None = None,
     logic_data: dict[str, Any] | None = None,
     src_dir: Path | None = None,
+    gate_data: dict[str, Any] | None = None,
 ) -> str:
     project = html.escape(str(data.get("project", "Projet")), quote=True)
     generated_at = html.escape(str(data.get("generated_at", "")), quote=True)
@@ -1398,12 +1739,17 @@ def render_autonomous_html(
     findings = data.get("findings", [])
 
     confirmed, uncertain = _collect_detection_findings(data, verified_data=verified_data, logic_data=logic_data)
-    confirmed_by_sev = {s: sum(1 for c in confirmed if c["severity"] == s) for s in SEVERITY_ORDER}
+    root_groups = group_confirmed_by_root_cause(confirmed)
+    confirmed_by_sev = {s: sum(1 for g in root_groups if g["severity"] == s) for s in SEVERITY_ORDER}
+    total_confirmed_occ = sum(int(g["total_occurrences"]) for g in root_groups)
     total_dur, total_cost, total_tokens = _compute_duration_and_cost(data, llm_metrics, coverage)
     cov_view = _build_coverage_summary_data(data, coverage, surface, logic_data, confirmed, uncertain)
     dep_groups, hygiene_findings = group_sca_dependencies(findings)
     pinning_groups = group_pinning_hygiene(findings)
     uncovered_stacks = _detect_uncovered_app_stacks(surface)
+    git_ctx = _detect_git_context(src_dir)
+    gate_label, gate_cls = _format_gate_status(gate_data)
+    files_in_error_map = cov_view.get("files_in_error") or summary.get("files_in_error") or {}
 
     rows_html: list[str] = []
     pure_fp_count = 0
@@ -1561,7 +1907,23 @@ def render_autonomous_html(
 
     report_badge = "RAPPORT ORIENTÉ DÉTECTION (FINAL)" if is_final else "SCAN DÉTERMINISTE (PHASE 1)"
     cost_display = f"${total_cost:.4f}" if total_cost is not None else ("$0.00" if total_tokens == 0 else "N/A")
-    confirmed_html = _render_confirmed_cards_html(confirmed, src_dir=src_dir)
+    confirmed_html = _render_confirmed_cards_html(root_groups, src_dir=src_dir)
+    confirmed_section_title = (
+        f"Failles confirmées ({len(root_groups)} causes racines / {total_confirmed_occ} occurrences)"
+        if total_confirmed_occ > len(root_groups)
+        else f"Failles confirmées ({len(root_groups)})"
+    )
+    git_meta_html = ""
+    if git_ctx:
+        br_part = f" ({html.escape(git_ctx['branch'], quote=True)})" if git_ctx.get("branch") else ""
+        git_meta_html = f" • Commit <code>{html.escape(git_ctx['sha'], quote=True)}</code>{br_part}"
+    scanner_summary_html = ", ".join(
+        html.escape(
+            _format_scanner_status_entry(k, str(v), files_in_error_map).replace("`", ""),
+            quote=True,
+        )
+        for k, v in (summary.get("scanner_status") or {}).items()
+    )
     uncertain_html = _render_uncertain_html(uncertain)
     unverified_html = _render_unverified_candidates_html(cov_view["candidates_unverified"])
     deps_html = _render_dependencies_html(dep_groups, hygiene_findings, pinning_groups=pinning_groups)
@@ -1694,22 +2056,23 @@ def render_autonomous_html(
   <header>
     <div>
       <h1>sec-audit — {project}</h1>
-      <div class="subtitle">Généré le {generated_at} • Rapport 100 % autonome (zéro dépendance externe)</div>
+      <div class="subtitle">Généré le {generated_at}{git_meta_html} • Rapport 100 % autonome (zéro dépendance externe)</div>
     </div>
     <span class="pill">{report_badge}</span>
   </header>
 
   <div class="cov-bar">
     <div><strong>Couverture :</strong> {html.escape(cov_view["one_line"], quote=True)}</div>
-    <div><strong>Durée :</strong> {total_dur:.1f}s &nbsp;|&nbsp; <strong>Coût LLM :</strong> {html.escape(cost_display, quote=True)}{f" ({_format_int(total_tokens)} tok)" if total_tokens else ""}</div>
+    <div><strong>Durée :</strong> {total_dur:.1f}s &nbsp;|&nbsp; <strong>Coût LLM :</strong> {html.escape(cost_display, quote=True)}{f" ({_format_int(total_tokens)} tok)" if total_tokens else ""} &nbsp;|&nbsp; <strong>Gate CI :</strong> <span class="badge {gate_cls}">{html.escape(gate_label, quote=True)}</span></div>
+    {f'<div style="flex-basis:100%;font-size:0.84rem;color:var(--muted)"><strong>Scanners :</strong> {scanner_summary_html}</div>' if scanner_summary_html else ''}
   </div>
   {uncovered_banner_html}
 
   <div class="grid">
-    <div class="card"><div class="val c-crit">{confirmed_by_sev['CRITICAL']}</div><div class="lbl">Confirmées Critical</div></div>
-    <div class="card"><div class="val c-high">{confirmed_by_sev['HIGH']}</div><div class="lbl">Confirmées High</div></div>
-    <div class="card"><div class="val c-med">{confirmed_by_sev['MEDIUM']}</div><div class="lbl">Confirmées Medium</div></div>
-    <div class="card"><div class="val c-low">{confirmed_by_sev['LOW']}</div><div class="lbl">Confirmées Low</div></div>
+    <div class="card"><div class="val c-crit">{confirmed_by_sev['CRITICAL']}</div><div class="lbl">Causes Critical</div></div>
+    <div class="card"><div class="val c-high">{confirmed_by_sev['HIGH']}</div><div class="lbl">Causes High</div></div>
+    <div class="card"><div class="val c-med">{confirmed_by_sev['MEDIUM']}</div><div class="lbl">Causes Medium</div></div>
+    <div class="card"><div class="val c-low">{confirmed_by_sev['LOW']}</div><div class="lbl">Causes Low</div></div>
     <div class="card"><div class="val c-info">{len(uncertain)}</div><div class="lbl">À confirmer</div></div>
     <div class="card"><div class="val c-info">{int(cat.get('secret', 0))}</div><div class="lbl">Secrets</div></div>
     <div class="card"><div class="val">{int(cat.get('sca', 0))}</div><div class="lbl">CVE (SCA)</div></div>
@@ -1719,7 +2082,7 @@ def render_autonomous_html(
   </div>
 
   <section class="panel" id="confirmed-findings">
-    <h2>Failles confirmées ({len(confirmed)})</h2>
+    <h2>{confirmed_section_title}</h2>
     {confirmed_html}
   </section>
 
@@ -1887,6 +2250,7 @@ def render_reports(
     surface = _load_optional_json(out_dir / "surface.json")
     verified_data = _load_optional_json(out_dir / "verified-candidates.json")
     logic_data = _load_optional_json(out_dir / "logic-audit.json")
+    gate_data = _load_optional_json(out_dir / "gate.json")
 
     triage_md = None
     logic_md = None
@@ -1930,6 +2294,7 @@ def render_reports(
         verified_data=verified_data,
         logic_data=logic_data,
         src_dir=resolved_src,
+        gate_data=gate_data,
     )
     html_content = render_autonomous_html(
         data,
@@ -1942,6 +2307,7 @@ def render_reports(
         verified_data=verified_data,
         logic_data=logic_data,
         src_dir=resolved_src,
+        gate_data=gate_data,
     )
 
     if is_final:

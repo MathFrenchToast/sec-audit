@@ -19,6 +19,7 @@ from typing import Any
 
 from sec_audit.issue_db import _connect, scan_file_hashes
 from sec_audit.normalize import redact_snippet
+from sec_audit.path_utils import is_test_path
 from sec_audit.sanitize_workspace import sanitized_llm_workspace
 from sec_audit.llm_runner import (
     OPENCODE_BEST_EFFORT_CONFIG,
@@ -42,11 +43,6 @@ TRACE_LINE_TOLERANCE = 5
 VERIFY_JSON_BLOCK_RE = re.compile(
     r"```(?:json\s+sec-audit-verify|sec-audit-verify|json)\s*\n(.*?)(?:\n```|$)",
     re.DOTALL | re.IGNORECASE,
-)
-
-TEST_PATH_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|specs?|fixtures?|mocks?)(?:/|$)|(?:\.test\.|\.spec\.|_test\.|^test_)",
-    re.IGNORECASE,
 )
 
 VERIFY_JSON_SCHEMA = json.dumps(
@@ -105,10 +101,6 @@ VERIFY_JSON_SCHEMA = json.dumps(
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def is_test_path(rel_path: str) -> bool:
-    return bool(TEST_PATH_RE.search((rel_path or "").replace("\\", "/")))
 
 
 def compute_contextual_severity(

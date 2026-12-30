@@ -140,25 +140,31 @@ def group_endpoints_into_batches(
     endpoints: list[dict[str, Any]],
     batch_size: int = DEFAULT_LOGIC_BATCH_SIZE,
 ) -> list[list[dict[str, Any]]]:
-    """Group prioritized endpoints by (priority_tier, resource_prefix, file) into batches of <= batch_size."""
+    """Group endpoints by controller file (ordered by the file's highest-priority tier) into batches of <= batch_size.
+
+    Keeping all routes of a single controller (NestJS, ASP.NET Core, Spring, Express) in the same batch avoids
+    repeated LLM reads of the same controller/guards/services across multiple tiers while preserving strict
+    priority-tier ordering across files.
+    """
     size = max(1, min(10, int(batch_size)))
     ordered = prioritize_endpoints(endpoints)
 
-    # Preserve strict priority tier order while keeping same-resource/file endpoints together
-    tier_buckets: dict[int, dict[tuple[str, str], list[dict[str, Any]]]] = {}
+    by_file: dict[str, list[dict[str, Any]]] = {}
     for ep in ordered:
-        tier = endpoint_priority_tier(ep)
-        grp_key = (resource_prefix(ep.get("path")), str(ep.get("file") or ""))
-        tier_buckets.setdefault(tier, {}).setdefault(grp_key, []).append(ep)
+        fkey = str(ep.get("file") or "")
+        by_file.setdefault(fkey, []).append(ep)
+
+    tier_buckets: dict[int, list[tuple[tuple[str, str], list[dict[str, Any]]]]] = {}
+    for fkey, items in by_file.items():
+        min_tier = min(endpoint_priority_tier(ep) for ep in items)
+        primary_res = resource_prefix(items[0].get("path"))
+        tier_buckets.setdefault(min_tier, []).append(((primary_res, fkey), items))
 
     batches: list[list[dict[str, Any]]] = []
     for tier in sorted(tier_buckets.keys()):
-        groups = tier_buckets[tier]
+        groups = sorted(tier_buckets[tier], key=lambda kv: kv[0])
         current: list[dict[str, Any]] = []
-        for grp_key in sorted(groups.keys()):
-            items = groups[grp_key]
-            # If adding this resource group would overflow current batch and current is non-empty,
-            # flush current first so a small resource stays intact in one batch.
+        for _grp_key, items in groups:
             if current and len(items) <= size and len(current) + len(items) > size:
                 batches.append(current)
                 current = []
