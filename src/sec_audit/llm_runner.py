@@ -334,7 +334,7 @@ def build_phase_prompt(
         f"{delta_ctx}\n"
         "Cadre d'exécution (mode non-interactif lecture seule) :\n"
         "- Opère en lecture seule : ne modifie et ne crée aucun fichier dans le dépôt.\n"
-        "- Utilise `read_file` pour lire les fichiers et uniquement des commandes d'inspection en lecture seule autorisées (`rg`, `grep`, `ls`, `wc`, `git ls-files`, `git log`, `git show`).\n"
+        "- Utilise des chemins relatifs au répertoire courant pour lire le code source (via `read_file` ou `Read`/`Glob`/`Grep` selon ton outil) et le chemin absolu du dossier des rapports pour lire `findings-compact.json` et `sbom.cdx.json` ; n'utilise que des commandes d'inspection en lecture seule autorisées (`rg`, `grep`, `ls`, `wc`, `git ls-files`).\n"
         "- Base ton analyse directement sur le code local du dépôt et les rapports générés (évite les recherches web superflues afin de garder un temps d'exécution court).\n"
         "- Adopte une posture strictement défensive orientée remédiation : ne génère jamais de payload offensif, "
         "de requête d'exploitation concrète ni de secret en clair.\n"
@@ -444,7 +444,12 @@ def parse_claude_json_output(raw_stdout: str) -> tuple[str, str | None, dict[str
             except json.JSONDecodeError:
                 continue
             is_error = bool(payload.get("is_error"))
-            response = str(payload.get("result") or "")
+            structured = payload.get("structured_output")
+            raw_result = payload.get("result")
+            if structured is not None and not is_error:
+                response = structured if isinstance(structured, str) else json.dumps(structured, ensure_ascii=False)
+            else:
+                response = str(raw_result or "")
             duration_ms = payload.get("duration_ms")
             duration_seconds = round(float(duration_ms) / 1000.0, 2) if isinstance(duration_ms, (int, float)) else None
             usage = _normalize_usage(payload.get("usage"))
@@ -542,6 +547,8 @@ def build_command(
             cmd.extend(["--resume", resume_conversation_id])
         if model:
             cmd.extend(["--model", model])
+        if effort and "--effort" in claude_flags:
+            cmd.extend(["--effort", effort])
         return cmd, None
 
     if provider == "opencode":
@@ -609,16 +616,16 @@ def invoke_llm_phase(
     timeout_sec, normalized_duration = parse_timeout_seconds(timeout_str)
     resolved_provider = detect_provider() if (provider == "auto" and not llm_cmd) else provider
 
-    if resume_conversation_id and resolved_provider in ("agy", "claude"):
-        prompt = RESUME_CONTINUATION_PROMPT
-    else:
-        prompt = build_phase_prompt(skill_path, phase, target_repo, out_dir, full_audit=full_audit)
-        resume_conversation_id = None
-
     with (
         sanitized_llm_workspace(target_repo, out_dir=out_dir) as llm_cwd,
         tempfile.NamedTemporaryFile("w", prefix=f"sec-audit-{phase}-", suffix=".md", encoding="utf-8", delete=True) as tf,
     ):
+        if resume_conversation_id and resolved_provider in ("agy", "claude"):
+            prompt = RESUME_CONTINUATION_PROMPT
+        else:
+            prompt = build_phase_prompt(skill_path, phase, llm_cwd, out_dir, full_audit=full_audit)
+            resume_conversation_id = None
+
         tf.write(prompt)
         tf.flush()
         prompt_path = Path(tf.name)

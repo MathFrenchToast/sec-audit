@@ -954,5 +954,204 @@ class TestP06SupplyChainPinning(unittest.TestCase):
             self.assertIn("c5c4eaa125fb8634", html_path.read_text(encoding="utf-8"))
 
 
+class TestClaudeCliCompatibility(unittest.TestCase):
+    def test_parse_claude_json_output_prefers_structured_output_and_feeds_verify_parser(self) -> None:
+        from sec_audit.llm_runner import parse_claude_json_output
+        from sec_audit.verify import parse_verify_output
+
+        raw = json.dumps(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "duration_ms": 4200,
+                "result": "",
+                "session_id": "sess-struct-1",
+                "total_cost_usd": 0.0123,
+                "usage": {"input_tokens": 500, "output_tokens": 120},
+                "structured_output": {
+                    "verdicts": [
+                        {
+                            "ref": "cd-abc123",
+                            "verdict": "CONFIRMED",
+                            "vuln_class": "sqli",
+                            "cwe": ["CWE-89"],
+                            "trace": [
+                                {"role": "entry", "file": "app.py", "line": 10, "note": "request.args"},
+                                {"role": "sink", "file": "app.py", "line": 15, "note": "cursor.execute"},
+                            ],
+                            "preconditions": "none",
+                            "missing_control": "parameterized query",
+                            "remediation": "use bind params",
+                            "base_severity": "HIGH",
+                        }
+                    ]
+                },
+            }
+        )
+        text, err, meta = parse_claude_json_output(raw)
+        self.assertIsNone(err)
+        self.assertEqual(meta["conversation_id"], "sess-struct-1")
+        self.assertAlmostEqual(meta["cost_usd"], 0.0123)
+        verdicts = parse_verify_output(text)
+        self.assertEqual(len(verdicts), 1)
+        self.assertEqual(verdicts[0]["ref"], "cd-abc123")
+        self.assertEqual(verdicts[0]["verdict"], "CONFIRMED")
+
+    def test_verify_json_schema_is_strict_root_object(self) -> None:
+        from sec_audit.verify import VERIFY_JSON_SCHEMA
+
+        schema = json.loads(VERIFY_JSON_SCHEMA)
+        self.assertEqual(schema["type"], "object")
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertEqual(schema["required"], ["verdicts"])
+        item_schema = schema["properties"]["verdicts"]["items"]
+        self.assertEqual(item_schema["type"], "object")
+        self.assertIs(item_schema["additionalProperties"], False)
+        self.assertEqual(set(item_schema["required"]), set(item_schema["properties"].keys()))
+        trace_item = item_schema["properties"]["trace"]["items"]
+        self.assertIs(trace_item["additionalProperties"], False)
+        self.assertEqual(set(trace_item["required"]), set(trace_item["properties"].keys()))
+
+    def test_claude_json_schema_only_passed_when_explicitly_requested(self) -> None:
+        from sec_audit.verify import VERIFY_JSON_SCHEMA, _invoke_verify_batch_once
+
+        captured_cmds: list[list[str]] = []
+
+        class _FakeProc:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):  # noqa: A002
+                return json.dumps({"is_error": False, "result": "ok", "total_cost_usd": 0.001}), ""
+
+            stdin = None
+            stdout = None
+            stderr = None
+
+        def _fake_popen(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            return _FakeProc()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out"
+            repo.mkdir()
+            out.mkdir()
+            flags = {"--restricted", "--strict-mcp-config", "--json-schema", "--effort"}
+            with (
+                mock.patch("sec_audit.llm_runner.detect_claude_flags", return_value=flags),
+                mock.patch("sec_audit.verify.detect_claude_flags", return_value=flags),
+                mock.patch("sec_audit.verify.subprocess.Popen", side_effect=_fake_popen),
+            ):
+                # D4 passes VERIFY_JSON_SCHEMA
+                _invoke_verify_batch_once(
+                    prompt="D4",
+                    target_repo=repo,
+                    out_dir=out,
+                    provider="claude",
+                    llm_cmd=None,
+                    model=None,
+                    effort="high",
+                    timeout_str="60s",
+                    json_schema=VERIFY_JSON_SCHEMA,
+                )
+                # D5 (logic_audit) passes no json_schema
+                _invoke_verify_batch_once(
+                    prompt="D5",
+                    target_repo=repo,
+                    out_dir=out,
+                    provider="claude",
+                    llm_cmd=None,
+                    model=None,
+                    effort="high",
+                    timeout_str="60s",
+                )
+
+        self.assertEqual(len(captured_cmds), 2)
+        self.assertIn("--json-schema", captured_cmds[0])
+        self.assertEqual(captured_cmds[0][captured_cmds[0].index("--json-schema") + 1], VERIFY_JSON_SCHEMA)
+        self.assertIn("--effort", captured_cmds[0])
+        self.assertEqual(captured_cmds[0][captured_cmds[0].index("--effort") + 1], "high")
+        self.assertNotIn("--json-schema", captured_cmds[1])
+
+    def test_claude_effort_omitted_when_flag_unsupported(self) -> None:
+        from sec_audit.llm_runner import build_command
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out"
+            repo.mkdir()
+            out.mkdir()
+            with mock.patch(
+                "sec_audit.llm_runner.detect_claude_flags",
+                return_value={"--restricted", "--strict-mcp-config"},
+            ):
+                cmd, _ = build_command(
+                    provider="claude",
+                    llm_cmd=None,
+                    prompt="P",
+                    target_repo=repo,
+                    out_dir=out,
+                    effort="high",
+                )
+        self.assertNotIn("--effort", cmd)
+
+    def test_invoke_llm_phase_prompt_uses_sanitized_cwd_not_raw_repo(self) -> None:
+        from sec_audit.llm_runner import invoke_llm_phase
+
+        captured: dict[str, Any] = {}
+
+        class _FakeProc:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):  # noqa: A002
+                return json.dumps({"is_error": False, "result": "# Triage OK", "usage": {"input_tokens": 10, "output_tokens": 5}}), ""
+
+        import subprocess
+
+        real_popen = subprocess.Popen
+
+        def _fake_popen(cmd, **kwargs):
+            if cmd and cmd[0] == "claude":
+                captured["cmd"] = list(cmd)
+                captured["cwd"] = kwargs.get("cwd")
+                return _FakeProc()
+            return real_popen(cmd, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "real-internal-repo"
+            out = repo / ".audit-report"
+            skill = Path(tmp) / "01-triage-sast.md"
+            repo.mkdir()
+            out.mkdir()
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            (out / "findings-compact.json").write_text(json.dumps({"findings": [], "delta": {"run_id": 1}}), encoding="utf-8")
+            skill.write_text("# Skill", encoding="utf-8")
+
+            with (
+                mock.patch("sec_audit.llm_runner.shutil.which", return_value="/usr/bin/claude"),
+                mock.patch("sec_audit.llm_runner.detect_claude_flags", return_value={"--restricted", "--strict-mcp-config"}),
+                mock.patch("sec_audit.llm_runner.subprocess.Popen", side_effect=_fake_popen),
+            ):
+                invoke_llm_phase(
+                    phase="triage",
+                    skill_path=skill,
+                    output_file=out / "TRIAGE.md",
+                    target_repo=repo,
+                    out_dir=out,
+                    provider="claude",
+                    llm_cmd=None,
+                    model=None,
+                    effort=None,
+                    timeout_str="60s",
+                )
+
+        prompt_arg = captured["cmd"][captured["cmd"].index("-p") + 1]
+        self.assertIn(captured["cwd"], prompt_arg)
+        self.assertNotIn(f"`{repo.resolve()}`", prompt_arg)
+        self.assertIn("--add-dir", captured["cmd"])
+        self.assertIn(str(out.resolve()), captured["cmd"])
+
+
 if __name__ == "__main__":
     unittest.main()

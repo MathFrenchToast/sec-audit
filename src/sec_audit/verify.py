@@ -51,33 +51,52 @@ TEST_PATH_RE = re.compile(
 
 VERIFY_JSON_SCHEMA = json.dumps(
     {
-        "type": "array",
-        "items": {
-            "type": "object",
-            "required": ["ref", "verdict", "vuln_class", "cwe", "trace", "base_severity"],
-            "properties": {
-                "ref": {"type": "string"},
-                "verdict": {"type": "string", "enum": ["CONFIRMED", "REFUTED", "UNCERTAIN"]},
-                "vuln_class": {"type": "string"},
-                "cwe": {"type": "array", "items": {"type": "string"}},
-                "trace": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "required": ["role", "file", "line", "note"],
-                        "properties": {
-                            "role": {"type": "string", "enum": ["entry", "hop", "sink", "mitigation"]},
-                            "file": {"type": "string"},
-                            "line": {"type": "integer"},
-                            "note": {"type": "string"},
+        "type": "object",
+        "required": ["verdicts"],
+        "additionalProperties": False,
+        "properties": {
+            "verdicts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": [
+                        "ref",
+                        "verdict",
+                        "vuln_class",
+                        "cwe",
+                        "trace",
+                        "preconditions",
+                        "missing_control",
+                        "remediation",
+                        "base_severity",
+                    ],
+                    "additionalProperties": False,
+                    "properties": {
+                        "ref": {"type": "string"},
+                        "verdict": {"type": "string", "enum": ["CONFIRMED", "REFUTED", "UNCERTAIN"]},
+                        "vuln_class": {"type": "string"},
+                        "cwe": {"type": "array", "items": {"type": "string"}},
+                        "trace": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["role", "file", "line", "note"],
+                                "additionalProperties": False,
+                                "properties": {
+                                    "role": {"type": "string", "enum": ["entry", "hop", "sink", "mitigation"]},
+                                    "file": {"type": "string"},
+                                    "line": {"type": "integer"},
+                                    "note": {"type": "string"},
+                                },
+                            },
                         },
+                        "preconditions": {"type": "string"},
+                        "missing_control": {"type": "string"},
+                        "remediation": {"type": "string"},
+                        "base_severity": {"type": "string", "enum": list(SEVERITY_LEVELS)},
                     },
                 },
-                "preconditions": {"type": "string"},
-                "missing_control": {"type": "string"},
-                "remediation": {"type": "string"},
-                "base_severity": {"type": "string", "enum": list(SEVERITY_LEVELS)},
-            },
+            }
         },
     },
     separators=(",", ":"),
@@ -668,6 +687,7 @@ def _invoke_verify_batch_once(
     model: str | None,
     effort: str | None,
     timeout_str: str,
+    json_schema: str | None = None,
 ) -> tuple[str, float, float | None, str | None]:
     """Execute one verification batch via hardened read-only LLM adapter.
 
@@ -692,9 +712,9 @@ def _invoke_verify_batch_once(
             timeout_str=norm_dur,
             prompt_file=prompt_path,
         )
-        # Use --json-schema on claude when available (D4.3)
-        if resolved_provider == "claude" and "--json-schema" in detect_claude_flags("claude"):
-            cmd.extend(["--json-schema", VERIFY_JSON_SCHEMA])
+        # Use --json-schema on claude only when explicitly supplied by caller (D4, never D5)
+        if json_schema and resolved_provider == "claude" and "--json-schema" in detect_claude_flags("claude"):
+            cmd.extend(["--json-schema", json_schema])
 
         t0 = time.monotonic()
         binary = cmd[0]
@@ -900,6 +920,7 @@ def verify_candidates(
                 model=model,
                 effort=effort,
                 timeout_str=batch_timeout,
+                json_schema=VERIFY_JSON_SCHEMA,
             )
             if cost is not None:
                 cost_acc = (cost_acc or 0.0) + cost
